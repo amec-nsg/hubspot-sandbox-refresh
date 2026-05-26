@@ -1,0 +1,288 @@
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Any, Iterable
+
+import httpx
+
+from hubspot_sandbox_refresh.logging_utils import get_verbose_logger
+
+
+class HubSpotAPIError(RuntimeError):
+    pass
+
+
+@dataclass
+class HubSpotClient:
+    token: str
+    portal_label: str
+    base_url: str = "https://api.hubapi.com"
+    timeout_seconds: float = 60.0
+    max_retries: int = 6
+
+    def __post_init__(self) -> None:
+        self._client = httpx.Client(
+            base_url=self.base_url,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json",
+            },
+            timeout=self.timeout_seconds,
+        )
+
+    def close(self) -> None:
+        self._client.close()
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        logger = get_verbose_logger()
+        last_failure: str | None = None
+        for attempt in range(self.max_retries + 1):
+            logger.info(
+                "portal=%s request method=%s path=%s attempt=%s params=%s json_keys=%s",
+                self.portal_label,
+                method,
+                path,
+                attempt + 1,
+                kwargs.get("params"),
+                sorted((kwargs.get("json") or {}).keys()),
+            )
+            try:
+                response = self._client.request(method, path, **kwargs)
+            except httpx.HTTPError as exc:
+                last_failure = f"transport error: {exc!r}"
+                logger.warning(
+                    "portal=%s request_error method=%s path=%s attempt=%s error=%r",
+                    self.portal_label,
+                    method,
+                    path,
+                    attempt + 1,
+                    exc,
+                )
+                if attempt >= self.max_retries:
+                    break
+                wait = min(2**attempt, 30)
+                logger.info(
+                    "portal=%s retrying method=%s path=%s wait_seconds=%s",
+                    self.portal_label,
+                    method,
+                    path,
+                    wait,
+                )
+                time.sleep(wait)
+                continue
+
+            logger.info(
+                "portal=%s response method=%s path=%s attempt=%s status=%s bytes=%s",
+                self.portal_label,
+                method,
+                path,
+                attempt + 1,
+                response.status_code,
+                len(response.content),
+            )
+
+            if response.status_code in (429, 500, 502, 503, 504):
+                last_failure = f"HTTP {response.status_code}: {response.text[:500]}"
+                if attempt >= self.max_retries:
+                    break
+                retry_after = response.headers.get("Retry-After")
+                if retry_after and retry_after.isdigit():
+                    wait = int(retry_after)
+                else:
+                    wait = min(2**attempt, 30)
+                logger.warning(
+                    "portal=%s transient_error method=%s path=%s attempt=%s status=%s wait_seconds=%s body=%s",
+                    self.portal_label,
+                    method,
+                    path,
+                    attempt + 1,
+                    response.status_code,
+                    wait,
+                    response.text[:500],
+                )
+                time.sleep(wait)
+                continue
+
+            if response.status_code >= 400:
+                logger.error(
+                    "portal=%s fatal_error method=%s path=%s status=%s body=%s",
+                    self.portal_label,
+                    method,
+                    path,
+                    response.status_code,
+                    response.text[:500],
+                )
+                raise HubSpotAPIError(
+                    f"[{self.portal_label}] {method} {path} failed ({response.status_code}): {response.text[:500]}"
+                )
+
+            if not response.content:
+                return {}
+            return response.json()
+
+        logger.error(
+            "portal=%s request_failed method=%s path=%s attempts=%s last_failure=%s",
+            self.portal_label,
+            method,
+            path,
+            self.max_retries + 1,
+            last_failure,
+        )
+        raise HubSpotAPIError(
+            f"[{self.portal_label}] {method} {path} failed after {self.max_retries + 1} attempts. "
+            f"Last failure: {last_failure}"
+        )
+
+    def list_schemas(self) -> list[dict[str, Any]]:
+        payload = self._request("GET", "/crm/v3/schemas")
+        return payload.get("results", [])
+
+    def list_properties(self, object_type: str) -> list[dict[str, Any]]:
+        payload = self._request("GET", f"/crm/v3/properties/{object_type}")
+        return payload.get("results", [])
+
+    def list_association_labels(
+        self, from_type: str, to_type: str
+    ) -> list[dict[str, Any]]:
+        payload = self._request(
+            "GET", f"/crm/v4/associations/{from_type}/{to_type}/labels"
+        )
+        return payload.get("results", [])
+
+    def list_pipelines(self, object_type: str) -> list[dict[str, Any]]:
+        payload = self._request("GET", f"/crm/v3/pipelines/{object_type}")
+        return payload.get("results", [])
+
+    def list_objects(self, object_type: str, properties: list[str]) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        after: str | None = None
+        while True:
+            params: dict[str, Any] = {"limit": 100, "archived": "false"}
+            if after:
+                params["after"] = after
+            if properties:
+                params["properties"] = ",".join(properties)
+            payload = self._request("GET", f"/crm/v3/objects/{object_type}", params=params)
+            results.extend(payload.get("results", []))
+            paging = payload.get("paging", {})
+            after = paging.get("next", {}).get("after")
+            if not after:
+                break
+        return results
+
+    @staticmethod
+    def _chunked(items: list[Any], size: int = 100) -> Iterable[list[Any]]:
+        for i in range(0, len(items), size):
+            yield items[i : i + size]
+
+    def batch_upsert(
+        self, object_type: str, records: list[dict[str, Any]], id_property: str
+    ) -> list[dict[str, Any]]:
+        if not records:
+            return []
+        all_results: list[dict[str, Any]] = []
+        for chunk in self._chunked(records, 100):
+            inputs = [
+                {
+                    "idProperty": id_property,
+                    "id": row["external_id"],
+                    "properties": row["properties"],
+                }
+                for row in chunk
+            ]
+            payload = self._request(
+                "POST",
+                f"/crm/v3/objects/{object_type}/batch/upsert",
+                json={"inputs": inputs},
+            )
+            all_results.extend(payload.get("results", []))
+        return all_results
+
+    def batch_read_by_id_property(
+        self, object_type: str, id_property: str, external_ids: list[str]
+    ) -> list[dict[str, Any]]:
+        if not external_ids:
+            return []
+        all_results: list[dict[str, Any]] = []
+        for chunk in self._chunked(external_ids, 100):
+            payload = self._request(
+                "POST",
+                f"/crm/v3/objects/{object_type}/batch/read",
+                json={
+                    "idProperty": id_property,
+                    "properties": [id_property],
+                    "inputs": [{"id": value} for value in chunk],
+                },
+            )
+            all_results.extend(payload.get("results", []))
+        return all_results
+
+    def batch_read_associations(
+        self, from_type: str, to_type: str, from_ids: list[str]
+    ) -> list[dict[str, Any]]:
+        if not from_ids:
+            return []
+        merged: dict[str, dict[str, Any]] = {}
+        path = f"/crm/v4/associations/{from_type}/{to_type}/batch/read"
+
+        def _merge(result: dict[str, Any]) -> str | None:
+            from_id = str((result.get("from") or {}).get("id") or "")
+            if not from_id:
+                return None
+            entry = merged.setdefault(from_id, {"from": {"id": from_id}, "to": []})
+            entry["to"].extend(result.get("to") or [])
+            next_after = (result.get("paging") or {}).get("next", {}).get("after")
+            return next_after
+
+        for chunk in self._chunked(from_ids, 100):
+            payload = self._request(
+                "POST", path, json={"inputs": [{"id": value} for value in chunk]}
+            )
+            pending: list[dict[str, str]] = []
+            for result in payload.get("results", []):
+                next_after = _merge(result)
+                if next_after:
+                    pending.append(
+                        {"id": str((result.get("from") or {}).get("id")), "after": next_after}
+                    )
+
+            while pending:
+                payload = self._request("POST", path, json={"inputs": pending})
+                pending = []
+                for result in payload.get("results", []):
+                    next_after = _merge(result)
+                    if next_after:
+                        pending.append(
+                            {
+                                "id": str((result.get("from") or {}).get("id")),
+                                "after": next_after,
+                            }
+                        )
+
+        return list(merged.values())
+
+    def batch_create_associations(
+        self, from_type: str, to_type: str, rows: list[dict[str, Any]]
+    ) -> None:
+        if not rows:
+            return
+        for chunk in self._chunked(rows, 100):
+            inputs = [
+                {
+                    "from": {"id": row["from_id"]},
+                    "to": {"id": row["to_id"]},
+                    "types": [
+                        {
+                            "associationCategory": row.get("category", "HUBSPOT_DEFINED"),
+                            "associationTypeId": row["type_id"],
+                        }
+                    ],
+                }
+                for row in chunk
+            ]
+            self._request(
+                "POST",
+                f"/crm/v4/associations/{from_type}/{to_type}/batch/create",
+                json={"inputs": inputs},
+            )

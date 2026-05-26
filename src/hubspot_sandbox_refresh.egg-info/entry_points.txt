@@ -1,0 +1,2 @@
+[console_scripts]
+hubspot-sandbox-refresh = hubspot_sandbox_refresh.main:main
