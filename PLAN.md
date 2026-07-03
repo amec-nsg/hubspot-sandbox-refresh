@@ -2,18 +2,13 @@
 
 ## Goal
 
-A Python CLI utility that copies CRM data (deals, companies, and the custom objects Property and Management Office) from a production HubSpot portal into a sandbox portal, so the sandbox has useful deal-centric data for testing. Re-runnable; idempotent via HubSpot's upsert-by-external-id.
+A Python CLI utility that copies configured CRM data from a production HubSpot portal into a sandbox portal, so the sandbox has useful deal-centric data for testing. Re-runnable; idempotent via HubSpot's upsert-by-external-id.
 
 ## Object model
 
-| Object              | Type           | External ID property   |
-|---------------------|----------------|------------------------|
-| Deal (a.k.a. Project) | Native         | `n4empire_project_id`  |
-| Company             | Native         | `n4empire_company_id`  |
-| Property            | Custom object  | `uid_4empire_property_id` |
-| Management Office   | Custom object  | `n4empire_office_id`   |
+Object logical names, native/custom type, output file names, custom object plural labels, and external-ID properties are defined in gitignored `hubspot-refresh.config.toml`.
 
-Custom object internal names (e.g. `p{portalId}_property`) are not known up front — they will be discovered at runtime via `/crm/v3/schemas` and cached to `data/schemas.json`. The UI names are `Properties` and `Management Offices`.
+Custom object internal names (e.g. `p{portalId}_some_object`) are not known up front — they will be discovered at runtime via `/crm/v3/schemas` and cached to `data/schemas.json`. Custom objects are matched across portals by their configured UI plural labels.
 
 ## Associations to sync
 
@@ -34,7 +29,8 @@ This split means a failed load doesn't require re-hitting prod, and we can diff 
 hubspot-sandbox-refresh/
   pyproject.toml          # uv-managed
   .env.example            # HUBSPOT_PROD_TOKEN, HUBSPOT_SANDBOX_TOKEN
-  .gitignore              # .env, data/, .venv
+  hubspot-refresh.config.example.toml # placeholder object config
+  .gitignore              # .env, hubspot-refresh.config.toml, data/, .venv
   src/hubspot_sandbox_refresh/
     __init__.py
     __main__.py           # python -m hubspot_sandbox_refresh
@@ -56,7 +52,7 @@ hubspot-sandbox-refresh/
 ## Module responsibilities
 
 ### `config.py`
-Single source of truth for the four object types. Each entry: logical name, native-or-custom, external-ID property name, properties-to-skip allowlist (read-only / calculated fields that HubSpot rejects on write — e.g. `hs_object_id`, `createdate`, `hs_lastmodifieddate`, and anything with `hs_calculated_` prefix).
+Loads object definitions from gitignored `hubspot-refresh.config.toml`. Each entry: logical name, native-or-custom, output file name, external-ID property name, and custom object plural label or native object type. Also contains the properties-to-skip allowlist (read-only / calculated fields that HubSpot rejects on write — e.g. `hs_object_id`, `createdate`, `hs_lastmodifieddate`, and anything with `hs_calculated_` prefix).
 
 ### `hubspot_client.py`
 Thin wrapper over `httpx.Client`, one instance per portal. Responsibilities:
@@ -69,7 +65,7 @@ Thin wrapper over `httpx.Client`, one instance per portal. Responsibilities:
 - Rate limit awareness: private apps are ~100 req/sec, 10 concurrent. We'll stay sequential in v1 — simpler and fast enough for batch endpoints.
 
 ### `schemas.py`
-- `GET /crm/v3/schemas` on the prod portal, filter for custom objects named `Properties` and `Management Offices` (UI label match on `labels.plural` or `name`).
+- `GET /crm/v3/schemas` on the prod portal, filter for configured custom objects by UI label match on `labels.plural` or `name`.
 - Persist `{object_type: {prod_internal_name, sandbox_internal_name, association_labels: [...]}}` to `data/schemas.json`.
 - Sandbox custom objects must already exist with matching schemas — the script will fail fast if they don't, with a clear message telling the user to copy the schema manually. (Schema copy is a separate, rare operation; not in scope for v1.)
 

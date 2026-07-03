@@ -9,17 +9,27 @@ Setup and run (Python 3.14 via mise, dependencies via `uv`):
 ```bash
 uv sync                                          # install deps into .venv
 cp .env.example .env                             # then fill in HUBSPOT_PROD_TOKEN + HUBSPOT_SANDBOX_TOKEN
+cp hubspot-refresh.config.example.toml hubspot-refresh.config.toml  # then fill in object/property config
 
 uv run hubspot-sandbox-refresh                   # full refresh: dump prod -> load sandbox
 uv run hubspot-sandbox-refresh dump              # dump only (prod -> data/*.json)
 uv run hubspot-sandbox-refresh load              # load only (data/*.json -> sandbox)
-uv run hubspot-sandbox-refresh schemas           # discover + print schema mapping, write data/schemas.json
-uv run hubspot-sandbox-refresh --dry-run         # any of the above with no writes to sandbox
+uv run hubspot-sandbox-refresh schemas           # discover + print schema summary, write data/schemas.json
+uv run hubspot-sandbox-refresh schemas --print-json  # also print the full schema mapping JSON
+uv run hubspot-sandbox-refresh --dry-run         # no writes to any portal; dump still runs fully, load skips upserts/associations
+uv run hubspot-sandbox-refresh --data-dir other-dir --config other.toml  # override defaults
 ```
 
 Equivalent: `uv run python -m hubspot_sandbox_refresh ...`.
 
-There is no test suite, lint config, or type-checker configured in this repo.
+### Development
+
+```bash
+uv sync --group dev      # install dev tooling (pytest, ruff, mypy)
+uv run ruff check .      # lint
+uv run mypy src/         # type-check
+uv run pytest            # unit tests
+```
 
 ## Architecture
 
@@ -40,14 +50,7 @@ The doc also contains `association_types`: prod `typeId` -> sandbox `typeId`, ma
 
 ### Object model
 
-Four objects, registered in `config.py:OBJECTS`. Each has an external-ID property used as the upsert key:
-
-| logical | kind | external ID |
-|---|---|---|
-| deal | native (`deals`) | `n4empire_project_id` |
-| company | native (`companies`) | `n4empire_company_id` |
-| property | custom (label `Properties`) | `uid_4empire_property_id` |
-| management_office | custom (label `Management Offices`) | `n4empire_office_id` |
+Objects are loaded from gitignored `hubspot-refresh.config.toml` via `config.load_objects_config()`, called once in `main()` and threaded as an `objects` parameter through `run_dump`, `run_load`, and `discover_schemas` (no module-level global — importing the package doesn't require a config file). `load_objects_config` returns an `AppConfig(objects, max_lengths)`; the optional `[max_lengths]` TOML table covers properties whose max length isn't exposed by the HubSpot schemas API but is still enforced on write. Each configured object has an external-ID property used as the upsert key. Keep real portal-specific object labels/property names out of committed files; update `hubspot-refresh.config.example.toml` only with placeholders.
 
 `GLOBAL_SKIP_PROPERTIES` in `config.py` is the always-strip-on-write list (`hs_object_id`, `createdate`, `hs_lastmodifieddate`, `hubspot_owner_id`). Anything with prefix `hs_calculated_` is also stripped. Properties marked `modificationMetadata.readOnlyValue=true` in the schema are stripped per-object.
 
@@ -55,10 +58,10 @@ Four objects, registered in `config.py:OBJECTS`. Each has an external-ID propert
 
 One `HubSpotClient` instance per portal, wrapping `httpx.Client`. Sequential (no concurrency by design — batch endpoints keep volume low). Handles:
 
-- Bearer-token auth, JSON content type.
-- Retry loop on 429/5xx and transport errors with exponential backoff capped at 30s, honoring `Retry-After` when numeric. Max 6 retries.
-- Pagination for `list_objects` (`paging.next.after`).
-- Chunked batch ops (size 100): `batch_upsert`, `batch_read_by_id_property`, `batch_read_associations` (with per-`from` paging continuation), `batch_create_associations`.
+- Bearer-token auth (kept out of `repr()`), JSON content type.
+- Retry loop on 429/5xx and transport errors with exponential backoff capped at 30s, honoring `Retry-After` (integer or fractional seconds, via `_parse_retry_after`). Max 6 retries.
+- Pagination for `list_objects` (`paging.next.after`). If the joined `properties` list would exceed `MAX_PROPERTIES_QUERY_CHARS` (3000), it switches to an ID-scan (`GET` with no `properties`) followed by `POST .../batch/read` in chunks of 100, to avoid oversized/truncated query strings.
+- Chunked batch ops (size 100): `batch_upsert` returns `(results, errors)` and `batch_create_associations` returns `errors`, so 207 multi-status partial failures surface to the caller (and the load summary) instead of vanishing; also `batch_read_by_id_property`, `batch_read_associations` (with per-`from` paging continuation).
 
 ### Logging and UI
 
@@ -68,9 +71,10 @@ One `HubSpotClient` instance per portal, wrapping `httpx.Client`. Sequential (no
 
 ## Important conventions and gotchas
 
-- **Schema cache is sticky.** `data/schemas.json` is reused on every run. If sandbox schema/labels/pipelines change, delete the file or run `... schemas` to refresh — stale caches will misroute writes or fail upserts.
-- **Label-matching is the cross-portal bridge.** Custom object names, enum option values, deal pipelines, and deal stages are all resolved by UI label match between portals. When labels diverge, the load surfaces it (warning for enums, hard fail for unmapped association labels, HubSpot 4xx for unmapped pipelines/stages).
+- **Schema cache is sticky.** `data/schemas.json` is reused on every run. If sandbox schema/labels/pipelines change, delete the file or run `... schemas` to refresh — stale caches will misroute writes or fail upserts. Every write stamps a `generated_at` timestamp; on load, a warning is printed if the cache is missing that stamp or older than `STALE_SCHEMA_CACHE_DAYS` (7 days) — it's only a warning, not a block.
+- **Label-matching is the cross-portal bridge.** Custom object names, enum option values, deal pipelines, and deal stages are all resolved by UI label match between portals. When labels diverge, the load surfaces it: a warning for ordinary enums (prod value dropped, record still loads), a hard fail for unmapped association labels, and for `pipeline`/`dealstage` specifically — a **skip**: any row whose pipeline or stage value isn't valid in the sandbox is excluded from the upsert entirely (rather than silently landing in HubSpot's default pipeline), counted as `skipped_unmapped_pipeline` in the load summary.
 - **Owners are intentionally dropped on write** — user IDs don't map between portals; records land un-owned in sandbox.
 - **Additive only.** Records deleted in prod are not removed from sandbox. Archived prod records (`archived=true`) are not pulled.
 - **Custom object schemas, pipelines, stages, and custom association labels must already exist in the sandbox** — this tool does not create schemas.
 - **Adding new properties to skip** — drop them into `GLOBAL_SKIP_PROPERTIES` in `config.py`; this is the documented escape hatch when HubSpot rejects a specific field on write.
+- **Paths are CWD-relative by default** (`data/`, `hubspot-refresh.config.toml`) — override with `--data-dir` / `--config` if running from another directory.

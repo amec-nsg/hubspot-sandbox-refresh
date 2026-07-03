@@ -1,5 +1,7 @@
 .env
+hubspot-refresh.config.toml
 .venv/
 data/
+*.egg-info/
 __pycache__/
 *.pyc

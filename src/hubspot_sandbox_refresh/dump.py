@@ -9,7 +9,7 @@ from hubspot_sandbox_refresh.config import (
     CALCULATED_PREFIXES,
     DATA_DIR,
     GLOBAL_SKIP_PROPERTIES,
-    OBJECTS,
+    ObjectConfig,
 )
 from hubspot_sandbox_refresh.hubspot_client import HubSpotClient
 from hubspot_sandbox_refresh.ui import (
@@ -72,19 +72,19 @@ def _target_type_ids(target: dict[str, Any]) -> set[int]:
 def run_dump(
     prod: HubSpotClient,
     schemas_doc: dict[str, Any],
+    objects: dict[str, ObjectConfig],
     data_dir: Path = DATA_DIR,
-    dry_run: bool = False,
 ) -> dict[str, Any]:
     started_at = time.monotonic()
     data_dir.mkdir(parents=True, exist_ok=True)
 
-    id_map: dict[str, dict[str, str]] = {logical: {} for logical in OBJECTS}
+    id_map: dict[str, dict[str, str]] = {logical: {} for logical in objects}
     object_summaries: list[dict[str, Any]] = []
 
-    object_total = len(OBJECTS)
+    object_total = len(objects)
     with make_progress(total=object_total) as progress:
         task_id = None if progress is None else progress.add_task("Dumping objects", total=object_total)
-        for index, (logical, cfg) in enumerate(OBJECTS.items(), start=1):
+        for index, (logical, cfg) in enumerate(objects.items(), start=1):
             object_started_at = time.monotonic()
             schema_obj = schemas_doc["objects"][logical]
             internal_name = schema_obj["prod_internal_name"]
@@ -97,31 +97,6 @@ def run_dump(
 
             if progress is not None and task_id is not None:
                 progress.update(task_id, description=f"Dumping {logical} from {internal_name}")
-
-            if dry_run:
-                if progress is not None and task_id is not None:
-                    progress.advance(task_id)
-                progress_success(
-                    progress,
-                    completed=index,
-                    total=object_total,
-                    elapsed_seconds=time.monotonic() - started_at,
-                    message=(
-                        f"Prepared {logical}: would list {internal_name} with {len(properties)} properties "
-                        f"({len(read_only_names)} read-only stripped) -> {data_dir / cfg.file_name}"
-                    ),
-                )
-                object_summaries.append(
-                    {
-                        "object": logical,
-                        "source": internal_name,
-                        "rows": 0,
-                        "skipped_missing_external_id": 0,
-                        "file": str(data_dir / cfg.file_name),
-                        "elapsed_seconds": time.monotonic() - object_started_at,
-                    }
-                )
-                continue
 
             records = prod.list_objects(internal_name, properties)
             output_rows: list[dict[str, Any]] = []
@@ -168,30 +143,6 @@ def run_dump(
             )
 
     association_started_at = time.monotonic()
-    if dry_run:
-        progress_success(
-            None,
-            completed=1,
-            total=1,
-            elapsed_seconds=time.monotonic() - started_at,
-            message=(
-                f"Prepared associations: would read {len(schemas_doc.get('association_types', []))} "
-                f"association types from prod -> {data_dir / 'associations.json'}"
-            ),
-        )
-        summary = {
-            "objects": object_summaries,
-            "associations": {
-                "rows": 0,
-                "pairs": len(schemas_doc.get("association_types", [])),
-                "file": str(data_dir / "associations.json"),
-                "elapsed_seconds": time.monotonic() - association_started_at,
-            },
-            "elapsed_seconds": time.monotonic() - started_at,
-        }
-        print_dump_summary(summary)
-        return summary
-
     associations: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str, str, int]] = set()
     association_types = schemas_doc.get("association_types", [])

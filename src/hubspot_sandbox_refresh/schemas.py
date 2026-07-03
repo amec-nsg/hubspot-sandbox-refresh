@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import UTC, datetime, timedelta
 from itertools import permutations
 from pathlib import Path
 from typing import Any
 
-from hubspot_sandbox_refresh.config import OBJECTS, SCHEMAS_FILE
-from hubspot_sandbox_refresh.hubspot_client import HubSpotClient
+from hubspot_sandbox_refresh.config import ObjectConfig, SCHEMAS_FILE
+from hubspot_sandbox_refresh.hubspot_client import HubSpotAPIError, HubSpotClient
+from hubspot_sandbox_refresh.logging_utils import get_verbose_logger
+from hubspot_sandbox_refresh.ui import warn
 
 
 class SchemaDiscoveryError(RuntimeError):
@@ -57,6 +60,9 @@ def _props_from_list(properties: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 prop.get("modificationMetadata", {}).get("readOnlyValue", False)
             ),
         }
+        max_length = prop.get("maxLength") or prop.get("max_length")
+        if max_length is not None:
+            entry["max_length"] = int(max_length)
         if prop.get("type") == "enumeration":
             entry["options"] = [
                 {"value": opt.get("value"), "label": opt.get("label")}
@@ -164,16 +170,21 @@ def _build_deal_pipeline_maps(
 
 
 def _resolve_object(
-    client: HubSpotClient, custom_schemas: list[dict[str, Any]], logical: str
+    client: HubSpotClient,
+    custom_schemas: list[dict[str, Any]],
+    objects: dict[str, ObjectConfig],
+    logical: str,
 ) -> dict[str, Any]:
-    cfg = OBJECTS[logical]
+    cfg = objects[logical]
     if cfg.kind == "native":
+        assert cfg.native_object_type is not None
         properties = client.list_properties(cfg.native_object_type)
         return {
             "internal_name": cfg.native_object_type,
             "properties": _props_from_list(properties),
         }
 
+    assert cfg.custom_label_plural is not None
     schema = _match_custom_schema(custom_schemas, cfg.custom_label_plural)
     internal_name = (
         schema.get("fullyQualifiedName")
@@ -187,20 +198,24 @@ def _resolve_object(
 
 
 def _collect_association_types(
-    client: HubSpotClient, object_mapping: dict[str, dict[str, Any]], side_key: str
+    client: HubSpotClient,
+    object_mapping: dict[str, dict[str, Any]],
+    side_key: str,
+    objects: dict[str, ObjectConfig],
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     seen: set[tuple[str, str, int]] = set()
 
-    for from_logical, to_logical in permutations(OBJECTS.keys(), 2):
+    for from_logical, to_logical in permutations(objects.keys(), 2):
         from_internal = object_mapping[from_logical][side_key]
         to_internal = object_mapping[to_logical][side_key]
         try:
             labels = client.list_association_labels(from_internal, to_internal)
-        except Exception as exc:  # pair may not be legal on this portal
-            print(
-                f"[schemas] warn: labels {from_logical}->{to_logical} unavailable: {exc}"
+        except HubSpotAPIError as exc:  # pair may not be legal on this portal
+            get_verbose_logger().warning(
+                "labels %s->%s unavailable: %s", from_logical, to_logical, exc
             )
+            warn(f"labels {from_logical}->{to_logical} unavailable: {exc}")
             continue
 
         for label in labels:
@@ -225,36 +240,16 @@ def _collect_association_types(
     return sorted(rows, key=lambda x: (x["from_type"], x["to_type"], x["type_id"]))
 
 
-def _validate_association_types(
-    prod_assoc_types: list[dict[str, Any]], sandbox_assoc_types: list[dict[str, Any]]
-) -> None:
-    sandbox_keys = {
-        (row["from_type"], row["to_type"], int(row["type_id"])) for row in sandbox_assoc_types
-    }
-    missing = [
-        row
-        for row in prod_assoc_types
-        if (row["from_type"], row["to_type"], int(row["type_id"])) not in sandbox_keys
-    ]
-    if missing:
-        rendered = "\n".join(
-            f"- {row['from_type']} -> {row['to_type']} typeId={row['type_id']} ({row.get('name') or 'unnamed'})"
-            for row in missing
-        )
-        raise SchemaDiscoveryError(
-            "Sandbox is missing one or more association labels/type IDs required by prod:\n"
-            + rendered
-        )
-
-
-def discover_schemas(prod: HubSpotClient, sandbox: HubSpotClient) -> dict[str, Any]:
+def discover_schemas(
+    prod: HubSpotClient, sandbox: HubSpotClient, objects: dict[str, ObjectConfig]
+) -> dict[str, Any]:
     prod_custom = prod.list_schemas()
     sandbox_custom = sandbox.list_schemas()
 
     mapping: dict[str, dict[str, Any]] = {}
-    for logical in OBJECTS:
-        prod_resolved = _resolve_object(prod, prod_custom, logical)
-        sandbox_resolved = _resolve_object(sandbox, sandbox_custom, logical)
+    for logical in objects:
+        prod_resolved = _resolve_object(prod, prod_custom, objects, logical)
+        sandbox_resolved = _resolve_object(sandbox, sandbox_custom, objects, logical)
         value_maps, unmapped_value_options = _build_value_maps(
             prod_resolved["properties"], sandbox_resolved["properties"]
         )
@@ -279,8 +274,8 @@ def discover_schemas(prod: HubSpotClient, sandbox: HubSpotClient) -> dict[str, A
             "unmapped_value_options": unmapped_value_options,
         }
 
-    prod_assoc = _collect_association_types(prod, mapping, "prod_internal_name")
-    sandbox_assoc = _collect_association_types(sandbox, mapping, "sandbox_internal_name")
+    prod_assoc = _collect_association_types(prod, mapping, "prod_internal_name", objects)
+    sandbox_assoc = _collect_association_types(sandbox, mapping, "sandbox_internal_name", objects)
 
     # Map prod type_ids to sandbox type_ids via (from, to, category, name) when IDs don't match.
     sandbox_by_key = {
@@ -336,12 +331,27 @@ def discover_schemas(prod: HubSpotClient, sandbox: HubSpotClient) -> dict[str, A
     }
 
 
+STALE_SCHEMA_CACHE_DAYS = 7
+
+
 def save_schemas(doc: dict[str, Any], path: Path = SCHEMAS_FILE) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    stamped = {**doc, "generated_at": datetime.now(UTC).isoformat()}
+    path.write_text(json.dumps(stamped, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def load_schemas(path: Path = SCHEMAS_FILE) -> dict[str, Any]:
     if not path.exists():
         raise FileNotFoundError(f"Schemas file does not exist: {path}")
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def schema_cache_is_stale(doc: dict[str, Any], *, now: datetime) -> bool:
+    generated_at_raw = doc.get("generated_at")
+    if not generated_at_raw:
+        return True
+    try:
+        generated_at = datetime.fromisoformat(generated_at_raw)
+    except ValueError:
+        return True
+    return now - generated_at > timedelta(days=STALE_SCHEMA_CACHE_DAYS)

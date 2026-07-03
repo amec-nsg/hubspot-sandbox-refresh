@@ -84,6 +84,8 @@ def _close_log_file() -> None:
     global _log_file_handle
     if _log_file_handle is None:
         return
+    sys.stdout = _console_stdout
+    sys.stderr = _console_stderr
     _log_file_handle.flush()
     _log_file_handle.close()
     _log_file_handle = None

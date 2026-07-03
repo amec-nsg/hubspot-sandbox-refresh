@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 import httpx
@@ -13,9 +13,21 @@ class HubSpotAPIError(RuntimeError):
     pass
 
 
+MAX_PROPERTIES_QUERY_CHARS = 3000
+
+
+def _parse_retry_after(value: str | None, attempt: int) -> float:
+    if value is not None:
+        try:
+            return min(float(value), 30.0)
+        except ValueError:
+            pass
+    return min(2**attempt, 30)
+
+
 @dataclass
 class HubSpotClient:
-    token: str
+    token: str = field(repr=False)
     portal_label: str
     base_url: str = "https://api.hubapi.com"
     timeout_seconds: float = 60.0
@@ -86,11 +98,7 @@ class HubSpotClient:
                 last_failure = f"HTTP {response.status_code}: {response.text[:500]}"
                 if attempt >= self.max_retries:
                     break
-                retry_after = response.headers.get("Retry-After")
-                if retry_after and retry_after.isdigit():
-                    wait = int(retry_after)
-                else:
-                    wait = min(2**attempt, 30)
+                wait = _parse_retry_after(response.headers.get("Retry-After"), attempt)
                 logger.warning(
                     "portal=%s transient_error method=%s path=%s attempt=%s status=%s wait_seconds=%s body=%s",
                     self.portal_label,
@@ -155,6 +163,30 @@ class HubSpotClient:
         return payload.get("results", [])
 
     def list_objects(self, object_type: str, properties: list[str]) -> list[dict[str, Any]]:
+        logger = get_verbose_logger()
+        joined_length = len(",".join(properties)) if properties else 0
+        if joined_length > MAX_PROPERTIES_QUERY_CHARS:
+            logger.info(
+                "portal=%s object_type=%s properties_query_chars=%s exceeds %s; "
+                "using id-scan + batch/read strategy",
+                self.portal_label,
+                object_type,
+                joined_length,
+                MAX_PROPERTIES_QUERY_CHARS,
+            )
+            return self._list_objects_via_batch_read(object_type, properties)
+
+        logger.info(
+            "portal=%s object_type=%s properties_query_chars=%s; using single-pass GET",
+            self.portal_label,
+            object_type,
+            joined_length,
+        )
+        return self._list_objects_via_get(object_type, properties)
+
+    def _list_objects_via_get(
+        self, object_type: str, properties: list[str]
+    ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         after: str | None = None
         while True:
@@ -171,6 +203,37 @@ class HubSpotClient:
                 break
         return results
 
+    def _list_object_ids(self, object_type: str) -> list[str]:
+        ids: list[str] = []
+        after: str | None = None
+        while True:
+            params: dict[str, Any] = {"limit": 100, "archived": "false"}
+            if after:
+                params["after"] = after
+            payload = self._request("GET", f"/crm/v3/objects/{object_type}", params=params)
+            ids.extend(
+                str(rec["id"]) for rec in payload.get("results", []) if rec.get("id") is not None
+            )
+            paging = payload.get("paging", {})
+            after = paging.get("next", {}).get("after")
+            if not after:
+                break
+        return ids
+
+    def _list_objects_via_batch_read(
+        self, object_type: str, properties: list[str]
+    ) -> list[dict[str, Any]]:
+        ids = self._list_object_ids(object_type)
+        results: list[dict[str, Any]] = []
+        for chunk in self._chunked(ids, 100):
+            payload = self._request(
+                "POST",
+                f"/crm/v3/objects/{object_type}/batch/read",
+                json={"properties": properties, "inputs": [{"id": value} for value in chunk]},
+            )
+            results.extend(payload.get("results", []))
+        return results
+
     @staticmethod
     def _chunked(items: list[Any], size: int = 100) -> Iterable[list[Any]]:
         for i in range(0, len(items), size):
@@ -178,10 +241,11 @@ class HubSpotClient:
 
     def batch_upsert(
         self, object_type: str, records: list[dict[str, Any]], id_property: str
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         if not records:
-            return []
+            return [], []
         all_results: list[dict[str, Any]] = []
+        all_errors: list[dict[str, Any]] = []
         for chunk in self._chunked(records, 100):
             inputs = [
                 {
@@ -197,7 +261,8 @@ class HubSpotClient:
                 json={"inputs": inputs},
             )
             all_results.extend(payload.get("results", []))
-        return all_results
+            all_errors.extend(payload.get("errors") or [])
+        return all_results, all_errors
 
     def batch_read_by_id_property(
         self, object_type: str, id_property: str, external_ids: list[str]
@@ -264,9 +329,10 @@ class HubSpotClient:
 
     def batch_create_associations(
         self, from_type: str, to_type: str, rows: list[dict[str, Any]]
-    ) -> None:
+    ) -> list[dict[str, Any]]:
         if not rows:
-            return
+            return []
+        all_errors: list[dict[str, Any]] = []
         for chunk in self._chunked(rows, 100):
             inputs = [
                 {
@@ -281,8 +347,10 @@ class HubSpotClient:
                 }
                 for row in chunk
             ]
-            self._request(
+            payload = self._request(
                 "POST",
                 f"/crm/v4/associations/{from_type}/{to_type}/batch/create",
                 json={"inputs": inputs},
             )
+            all_errors.extend(payload.get("errors") or [])
+        return all_errors

@@ -1,6 +1,6 @@
 # hubspot-sandbox-refresh
 
-A Python CLI that copies deals, companies, and the custom objects **Properties** and **Management Offices** from a production HubSpot portal into a sandbox portal, so the sandbox has useful deal-centric data for testing. Re-runnable and idempotent via HubSpot's upsert-by-external-id.
+A Python CLI that copies configured HubSpot CRM objects from a production portal into a sandbox portal, so the sandbox has useful deal-centric data for testing. Re-runnable and idempotent via HubSpot's upsert-by-external-id.
 
 During schema discovery it also builds mapping data for:
 - custom object internal names between portals
@@ -23,9 +23,10 @@ Two phases, with JSON on disk between them:
 - Two HubSpot **private-app** tokens:
   - `HUBSPOT_PROD_TOKEN` — scopes: `crm.objects.{deals,companies,custom}.read`, `crm.schemas.{deals,companies,custom}.read`
   - `HUBSPOT_SANDBOX_TOKEN` — same as prod, plus the `.write` equivalents
+- A local `hubspot-refresh.config.toml` defining which objects to copy and their external-ID properties.
 - The sandbox portal must already have:
-  - Custom object schemas for **Properties** and **Management Offices** (matching internal names are discovered at runtime; the UI-label match is what connects the two portals).
-  - Matching external-ID properties on every object: `n4empire_project_id`, `n4empire_company_id`, `uid_4empire_property_id` (for the Properties custom object), `n4empire_office_id`.
+  - Any configured custom object schemas. Matching internal names are discovered at runtime; the configured UI plural label is what connects the two portals.
+  - Matching external-ID properties on every configured object.
   - Matching property definitions for any fields you expect to load.
   - Association labels used by prod.
 - For best results, enum option labels and deal pipeline/stage labels should match between prod and sandbox. The app will translate differing internal values/IDs when it can find an unambiguous label match.
@@ -35,7 +36,9 @@ Two phases, with JSON on disk between them:
 ```bash
 uv sync
 cp .env.example .env
+cp hubspot-refresh.config.example.toml hubspot-refresh.config.toml
 # then edit .env and fill in both tokens
+# and edit hubspot-refresh.config.toml for your HubSpot objects/properties
 ```
 
 ## Usage
@@ -52,11 +55,17 @@ uv run hubspot-sandbox-refresh load
 
 # discover and print custom-object schema mapping between the two portals
 uv run hubspot-sandbox-refresh schemas
+uv run hubspot-sandbox-refresh schemas --print-json   # also print the full mapping JSON
 
-# show what would happen without touching either portal's writes
+# --dry-run means no writes to any HubSpot portal. Dump never writes to a portal anyway
+# (it only reads prod and writes local JSON), so it always runs fully regardless of this
+# flag. Load skips upserts and association creates and prints what would change instead.
 uv run hubspot-sandbox-refresh --dry-run
-uv run hubspot-sandbox-refresh dump --dry-run
 uv run hubspot-sandbox-refresh load --dry-run
+
+# override the default data/ directory and config file path (useful if not running from
+# the repo root, or to keep multiple portal configs side by side)
+uv run hubspot-sandbox-refresh --data-dir /path/to/data --config /path/to/config.toml
 ```
 
 You can also invoke the module directly: `uv run python -m hubspot_sandbox_refresh ...`.
@@ -80,12 +89,21 @@ data/
     run-*.log                # verbose per-run logs
 ```
 
-Everything in `data/` is gitignored.
+Everything in `data/` is gitignored. The real `hubspot-refresh.config.toml` is also gitignored because it may contain portal-specific object and property names.
+
+## Development
+
+```bash
+uv sync --group dev   # install pytest, ruff, mypy
+uv run ruff check .
+uv run mypy src/
+uv run pytest
+```
 
 ## Caveats
 
 - **Owners** (`hubspot_owner_id`) are dropped on write — user IDs don't map between portals. Records land un-owned in sandbox.
-- **Pipelines and deal stages** are translated by matching labels when possible. If a prod pipeline/stage has no matching sandbox label, HubSpot will reject the upsert; align labels before running load.
+- **Pipelines and deal stages** are translated by matching labels when possible. If a prod pipeline/stage has no matching sandbox label, that row is skipped entirely rather than loaded into HubSpot's default pipeline — align labels before running load if you don't want rows skipped. Skipped counts show up as "Skipped Pipeline" in the load summary.
 - **Enumeration values** are also translated by matching option labels when possible. If a prod option has no unique sandbox label match, the app leaves the original value in place and warns during load; HubSpot may then reject that record.
 - **Association labels** (custom ones) must also exist in sandbox. The `schemas` command surfaces the full mapping; missing labels fail during schema discovery with a readable error.
 - **Archived records** in prod are not pulled (`archived=false`).
@@ -95,6 +113,8 @@ Everything in `data/` is gitignored.
 ## Troubleshooting
 
 - `Missing required environment variable: HUBSPOT_*_TOKEN` — `.env` wasn't loaded or the token field is blank.
+- `Missing local config file: hubspot-refresh.config.toml` — copy `hubspot-refresh.config.example.toml` and fill it in.
 - Load fails on a pipeline / dealstage / enum property — re-run `uv run hubspot-sandbox-refresh schemas` and confirm the labels/options match closely enough to build a mapping; otherwise align the sandbox config or add the property to `GLOBAL_SKIP_PROPERTIES` in `src/hubspot_sandbox_refresh/config.py`.
 - Load-only mode requires existing `data/*.json` files from a prior dump.
-- Stale schema cache — delete `data/schemas.json` or refresh it with `uv run hubspot-sandbox-refresh schemas` and re-run.
+- Stale schema cache — delete `data/schemas.json` or refresh it with `uv run hubspot-sandbox-refresh schemas` and re-run. A warning is printed automatically if the cached file is missing its timestamp or is more than 7 days old (this is a warning, not a hard stop).
+- Upsert rejects a value on a property length limit not reported by HubSpot's schema API — add it to the optional `[max_lengths]` table in `hubspot-refresh.config.toml`.

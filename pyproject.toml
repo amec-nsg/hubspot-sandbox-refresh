@@ -2,7 +2,7 @@
 name = "hubspot-sandbox-refresh"
 version = "0.1.0"
 description = "Dump and load selected HubSpot CRM objects from prod to sandbox"
-readme = "PLAN.md"
+readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
   "httpx>=0.28.0",
@@ -22,3 +22,19 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[dependency-groups]
+dev = [
+  "mypy>=1.13",
+  "pytest>=8.3",
+  "ruff>=0.8",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.mypy]
+python_version = "3.14"
+strict = false
+check_untyped_defs = true

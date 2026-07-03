@@ -55,6 +55,10 @@ def warn(message: str) -> None:
     _stdout_console().print(f"[bold yellow]⚠[/bold yellow] {message}")
 
 
+def error(message: str) -> None:
+    _stdout_console().print(f"[bold red]✖[/bold red] {message}")
+
+
 def print_phase_panel(title: str, message: str, *, style: str = "cyan") -> None:
     _stdout_console().print(
         Panel.fit(message, title=f"[bold]{title}[/bold]", border_style=style, padding=(0, 1))
@@ -154,6 +158,8 @@ def print_load_summary(summary: dict[str, Any]) -> None:
             row["rows"],
             row["resolved_ids"],
             row["translated_rows"],
+            row.get("skipped_unmapped_pipeline", 0),
+            row.get("failed", 0),
             format_duration(row["elapsed_seconds"]),
         ]
         for row in summary["objects"]
@@ -165,12 +171,23 @@ def print_load_summary(summary: dict[str, Any]) -> None:
             summary["associations"]["rows"],
             f"skipped={summary['associations']['skipped']}",
             "-",
+            "-",
+            summary["associations"].get("failed", 0),
             format_duration(summary["associations"]["elapsed_seconds"]),
         ]
     )
     print_summary_table(
         "Load summary",
-        ["Object", "Target", "Rows", "Resolved IDs", "Translated", "Time"],
+        [
+            "Object",
+            "Target",
+            "Rows",
+            "Resolved IDs",
+            "Translated",
+            "Skipped Pipeline",
+            "Failed",
+            "Time",
+        ],
         object_rows,
         style="green",
     )

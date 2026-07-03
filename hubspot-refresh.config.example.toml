@@ -1,0 +1,31 @@
+# Copy this file to hubspot-refresh.config.toml and fill in your portal-specific
+# object labels and external-ID property names. The real config file is gitignored.
+
+[objects.deal]
+file_name = "deals.json"
+external_id_property = "your_deal_external_id_property"
+kind = "native"
+native_object_type = "deals"
+
+[objects.company]
+file_name = "companies.json"
+external_id_property = "your_company_external_id_property"
+kind = "native"
+native_object_type = "companies"
+
+[objects.property]
+file_name = "properties.json"
+external_id_property = "your_property_external_id_property"
+kind = "custom"
+custom_label_plural = "Your Custom Object Plural Label"
+
+[objects.management_office]
+file_name = "management_offices.json"
+external_id_property = "your_management_office_external_id_property"
+kind = "custom"
+custom_label_plural = "Your Other Custom Object Plural Label"
+
+# Optional: property max lengths not exposed by the HubSpot schemas API but still
+# enforced by the upsert endpoint. Uncomment and adjust as needed.
+# [max_lengths]
+# your_property_name = 50
