@@ -150,6 +150,16 @@ class HubSpotClient:
         payload = self._request("GET", f"/crm/v3/properties/{object_type}")
         return payload.get("results", [])
 
+    def get_property(self, object_type: str, property_name: str) -> dict[str, Any]:
+        return self._request("GET", f"/crm/v3/properties/{object_type}/{property_name}")
+
+    def update_property(
+        self, object_type: str, property_name: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        return self._request(
+            "PATCH", f"/crm/v3/properties/{object_type}/{property_name}", json=payload
+        )
+
     def list_association_labels(
         self, from_type: str, to_type: str
     ) -> list[dict[str, Any]]:

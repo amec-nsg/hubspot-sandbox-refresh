@@ -255,6 +255,7 @@ def discover_schemas(
         )
 
         extra_mappings: dict[str, dict[str, str]] = {}
+        sandbox_pipeline_values: dict[str, list[str]] = {}
         if logical == "deal":
             prod_pipelines = prod.list_pipelines("deals")
             sandbox_pipelines = sandbox.list_pipelines("deals")
@@ -263,6 +264,21 @@ def discover_schemas(
                 extra_mappings["pipeline"] = pipeline_map
             if stage_map:
                 extra_mappings["dealstage"] = stage_map
+            # The pipelines API is the source of truth for valid pipeline/dealstage
+            # values — the properties API may return those two with no options.
+            sandbox_pipeline_values = {
+                "pipeline": sorted(
+                    {str(p["id"]) for p in sandbox_pipelines if p.get("id")}
+                ),
+                "dealstage": sorted(
+                    {
+                        str(s["id"])
+                        for p in sandbox_pipelines
+                        for s in p.get("stages", [])
+                        if s.get("id")
+                    }
+                ),
+            }
 
         mapping[logical] = {
             "prod_internal_name": prod_resolved["internal_name"],
@@ -272,6 +288,7 @@ def discover_schemas(
             "sandbox_properties": sandbox_resolved["properties"],
             "value_maps": {**value_maps, **extra_mappings},
             "unmapped_value_options": unmapped_value_options,
+            "sandbox_pipeline_values": sandbox_pipeline_values,
         }
 
     prod_assoc = _collect_association_types(prod, mapping, "prod_internal_name", objects)

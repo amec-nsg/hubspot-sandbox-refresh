@@ -116,6 +116,13 @@ GLOBAL_SKIP_PROPERTIES = {
     "createdate",
     "hs_lastmodifieddate",
     "hubspot_owner_id",
+    # Derived from owner/business-unit assignment, which doesn't map between
+    # portals (owners are dropped on write).
+    "hs_owning_teams",
+    "hs_all_assigned_business_unit_ids",
+    # References an engagement by portal-specific ID; engagements aren't migrated,
+    # so the sandbox rejects the write with INVALID_OBJECT_COORDINATES.
+    "hs_pinned_engagement_id",
 }
 
 CALCULATED_PREFIXES = ("hs_calculated_",)

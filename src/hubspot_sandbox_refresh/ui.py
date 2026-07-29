@@ -158,6 +158,7 @@ def print_load_summary(summary: dict[str, Any]) -> None:
             row["rows"],
             row["resolved_ids"],
             row["translated_rows"],
+            row.get("created_options", 0),
             row.get("skipped_unmapped_pipeline", 0),
             row.get("failed", 0),
             format_duration(row["elapsed_seconds"]),
@@ -172,6 +173,7 @@ def print_load_summary(summary: dict[str, Any]) -> None:
             f"skipped={summary['associations']['skipped']}",
             "-",
             "-",
+            "-",
             summary["associations"].get("failed", 0),
             format_duration(summary["associations"]["elapsed_seconds"]),
         ]
@@ -184,6 +186,7 @@ def print_load_summary(summary: dict[str, Any]) -> None:
             "Rows",
             "Resolved IDs",
             "Translated",
+            "New Options",
             "Skipped Pipeline",
             "Failed",
             "Time",

@@ -5,8 +5,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from hubspot_sandbox_refresh.config import DATA_DIR, ObjectConfig
-from hubspot_sandbox_refresh.hubspot_client import HubSpotClient
+from hubspot_sandbox_refresh.config import (
+    CALCULATED_PREFIXES,
+    DATA_DIR,
+    GLOBAL_SKIP_PROPERTIES,
+    ObjectConfig,
+)
+from hubspot_sandbox_refresh.hubspot_client import HubSpotAPIError, HubSpotClient
 from hubspot_sandbox_refresh.logging_utils import get_verbose_logger
 from hubspot_sandbox_refresh.schemas import _props_from_list
 from hubspot_sandbox_refresh.ui import (
@@ -35,6 +40,19 @@ def _read_json(path: Path):
             f"Missing required file: {path}. Run `hubspot-sandbox-refresh dump` first."
         )
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _strip_skipped_properties(rows: list[dict]) -> set[str]:
+    """Drop always-skip properties at load time too, so skip-list changes take
+    effect on existing data files without a re-dump. Returns the stripped names."""
+    stripped: set[str] = set()
+    for row in rows:
+        props = row.get("properties") or {}
+        for key in list(props):
+            if key in GLOBAL_SKIP_PROPERTIES or key.startswith(CALCULATED_PREFIXES):
+                del props[key]
+                stripped.add(key)
+    return stripped
 
 
 def _translate_row_values(
@@ -100,13 +118,23 @@ _PIPELINE_STAGE_PROPERTY_NAMES = {"pipeline", "dealstage"}
 
 
 def _drop_rows_with_unmapped_pipeline_or_stage(
-    rows: list[dict], sandbox_props: list[dict[str, Any]]
+    rows: list[dict],
+    sandbox_props: list[dict[str, Any]],
+    pipeline_values: dict[str, list[str]] | None = None,
 ) -> tuple[list[dict], int, dict[str, set[str]]]:
     valid_values_by_prop = {
         prop["name"]: {str(opt.get("value")) for opt in prop.get("options", [])}
         for prop in sandbox_props
         if prop.get("name") in _PIPELINE_STAGE_PROPERTY_NAMES and prop.get("type") == "enumeration"
     }
+    # The pipelines API (captured at schema discovery) is authoritative — the
+    # properties API may return pipeline/dealstage with an empty options list.
+    for prop_name, values in (pipeline_values or {}).items():
+        if prop_name in _PIPELINE_STAGE_PROPERTY_NAMES and values:
+            valid_values_by_prop[prop_name] = {str(value) for value in values}
+    # An empty valid set means we have no data for that property, not that every
+    # value is invalid — skip validation rather than skipping every row.
+    valid_values_by_prop = {k: v for k, v in valid_values_by_prop.items() if v}
     if not valid_values_by_prop:
         return rows, 0, {}
 
@@ -131,13 +159,145 @@ def _drop_rows_with_unmapped_pipeline_or_stage(
     return kept, skipped, invalid
 
 
-def _drop_invalid_enum_values(
+def _collect_missing_enum_values(
     rows: list[dict], sandbox_props: list[dict[str, Any]]
 ) -> dict[str, set[str]]:
     valid_values_by_prop = {
         prop["name"]: {str(opt.get("value")) for opt in prop.get("options", [])}
         for prop in sandbox_props
-        if prop.get("name") and prop.get("type") == "enumeration"
+        if prop.get("name")
+        and prop.get("type") == "enumeration"
+        and prop["name"] not in _PIPELINE_STAGE_PROPERTY_NAMES
+    }
+    missing: dict[str, set[str]] = {}
+
+    for row in rows:
+        props = row.get("properties") or {}
+        for prop_name, valid_values in valid_values_by_prop.items():
+            raw = props.get(prop_name)
+            if raw is None or raw == "":
+                continue
+            for part in str(raw).split(";"):
+                key = part.strip()
+                if key and key not in valid_values:
+                    missing.setdefault(prop_name, set()).add(key)
+
+    return missing
+
+
+def _create_missing_enum_options(
+    sandbox: HubSpotClient,
+    logical: str,
+    internal_name: str,
+    rows: list[dict],
+    sandbox_props: list[dict[str, Any]],
+    prod_props: list[dict[str, Any]],
+    dry_run: bool = False,
+) -> dict[str, list[str]]:
+    """Create sandbox enum options for prod values used in the data but missing there.
+
+    New options keep the prod internal value (so no value_map is needed) and take the
+    prod option's label when one exists, falling back to the raw value. Mutates
+    sandbox_props in place so downstream validation accepts the new values.
+
+    pipeline/dealstage are excluded — pipelines must pre-exist. Properties whose
+    options are read-only in the sandbox are skipped with a warning; their values
+    fall through to the usual drop logic. Returns {property_name: [values created]}.
+    """
+    missing = _collect_missing_enum_values(rows, sandbox_props)
+    if not missing:
+        return {}
+
+    prod_labels: dict[str, dict[str, str]] = {}
+    for prop in prod_props:
+        if prop.get("type") != "enumeration":
+            continue
+        prod_labels[prop["name"]] = {
+            str(opt["value"]): str(opt.get("label") or opt["value"])
+            for opt in prop.get("options", [])
+            if opt.get("value") is not None
+        }
+
+    sandbox_by_name = {p["name"]: p for p in sandbox_props if p.get("name")}
+    created: dict[str, list[str]] = {}
+
+    for prop_name in sorted(missing):
+        values = sorted(missing[prop_name])
+        labels = prod_labels.get(prop_name, {})
+        cached_prop = sandbox_by_name[prop_name]
+
+        if dry_run:
+            cached_prop.setdefault("options", []).extend(
+                {"value": value, "label": labels.get(value, value)} for value in values
+            )
+            created[prop_name] = values
+            continue
+
+        try:
+            live = sandbox.get_property(internal_name, prop_name)
+        except HubSpotAPIError as exc:
+            warn(f"{logical}.{prop_name}: could not read property to add options: {exc}")
+            continue
+
+        modification_metadata = live.get("modificationMetadata", {})
+        if modification_metadata.get("readOnlyOptions", False) or modification_metadata.get(
+            "readOnlyDefinition", False
+        ):
+            warn(
+                f"{logical}.{prop_name}: options are read-only in sandbox; cannot create: "
+                + ", ".join(values)
+            )
+            continue
+
+        live_options = list(live.get("options", []))
+        existing_values = {str(opt.get("value")) for opt in live_options}
+        new_values = [value for value in values if value not in existing_values]
+        new_options = [
+            {
+                "label": labels.get(value, value),
+                "value": value,
+                "hidden": False,
+                "displayOrder": -1,
+            }
+            for value in new_values
+        ]
+
+        if new_options:
+            try:
+                sandbox.update_property(
+                    internal_name, prop_name, {"options": live_options + new_options}
+                )
+            except HubSpotAPIError as exc:
+                warn(
+                    f"{logical}.{prop_name}: failed to create option(s) "
+                    f"{', '.join(new_values)}: {exc}"
+                )
+                continue
+            created[prop_name] = new_values
+
+        # Refresh the cached option list from live state; this also picks up options
+        # that already existed live but were missing from a stale schema cache.
+        cached_prop["options"] = [
+            {"value": str(opt["value"]), "label": opt.get("label")}
+            for opt in live_options + new_options
+            if opt.get("value") is not None
+        ]
+
+    return created
+
+
+def _drop_invalid_enum_values(
+    rows: list[dict], sandbox_props: list[dict[str, Any]]
+) -> dict[str, set[str]]:
+    # pipeline/dealstage are validated (and rows skipped) by
+    # _drop_rows_with_unmapped_pipeline_or_stage; dropping just the value here
+    # would silently land the row in HubSpot's default pipeline.
+    valid_values_by_prop = {
+        prop["name"]: {str(opt.get("value")) for opt in prop.get("options", [])}
+        for prop in sandbox_props
+        if prop.get("name")
+        and prop.get("type") == "enumeration"
+        and prop["name"] not in _PIPELINE_STAGE_PROPERTY_NAMES
     }
     invalid: dict[str, set[str]] = {}
 
@@ -193,6 +353,14 @@ def run_load(
             if progress is not None and task_id is not None:
                 progress.update(task_id, description=f"Loading {logical} into {internal_name}")
 
+            stripped_props = _strip_skipped_properties(rows)
+            if stripped_props:
+                progress_info(
+                    progress,
+                    f"{logical}: stripped always-skip properties still present in the data "
+                    f"file (stale dump): {', '.join(sorted(stripped_props))}",
+                )
+
             translated_count = 0
             unmapped_value_options = obj_schema.get("unmapped_value_options", {})
             if unmapped_value_options:
@@ -232,7 +400,9 @@ def run_load(
                 )
 
             rows, skipped_unmapped_pipeline, invalid_pipeline_values = (
-                _drop_rows_with_unmapped_pipeline_or_stage(rows, sandbox_props)
+                _drop_rows_with_unmapped_pipeline_or_stage(
+                    rows, sandbox_props, obj_schema.get("sandbox_pipeline_values")
+                )
             )
             for prop_name, values in invalid_pipeline_values.items():
                 preview = ", ".join(sorted(values)[:5])
@@ -245,6 +415,26 @@ def run_load(
                 warn(
                     f"{logical}: skipped {skipped_unmapped_pipeline} row(s) with an unmapped "
                     f"pipeline/dealstage value"
+                )
+
+            created_options = _create_missing_enum_options(
+                sandbox,
+                logical,
+                internal_name,
+                rows,
+                sandbox_props,
+                obj_schema.get("properties", []),
+                dry_run=dry_run,
+            )
+            created_option_count = sum(len(values) for values in created_options.values())
+            for prop_name, created_values in created_options.items():
+                preview = ", ".join(created_values[:5])
+                extra = "" if len(created_values) <= 5 else f" (+{len(created_values) - 5} more)"
+                progress_info(
+                    progress,
+                    f"{logical}.{prop_name}: "
+                    + ("would create" if dry_run else "created")
+                    + f" {len(created_values)} missing enum option(s) in sandbox: {preview}{extra}",
                 )
 
             invalid_enum_values = _drop_invalid_enum_values(rows, sandbox_props)
@@ -318,6 +508,7 @@ def run_load(
                     "rows": len(rows),
                     "resolved_ids": len(ext_to_hs[logical]),
                     "translated_rows": translated_count,
+                    "created_options": created_option_count,
                     "failed": failed_count,
                     "skipped_unmapped_pipeline": skipped_unmapped_pipeline,
                     "elapsed_seconds": time.monotonic() - object_started_at,

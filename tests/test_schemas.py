@@ -222,6 +222,39 @@ def test_discover_schemas_direct_type_id_match():
     ]
 
 
+def test_discover_schemas_records_sandbox_pipeline_values():
+    prod = FakeClient(
+        pipelines={
+            "deals": [
+                {
+                    "id": "default",
+                    "label": "Sales Pipeline",
+                    "stages": [{"id": "s1", "label": "New"}],
+                }
+            ]
+        }
+    )
+    sandbox = FakeClient(
+        pipelines={
+            "deals": [
+                {
+                    "id": "default",
+                    "label": "Sales Pipeline",
+                    "stages": [{"id": "s1", "label": "New"}, {"id": "s2", "label": "Won"}],
+                }
+            ]
+        }
+    )
+
+    doc = discover_schemas(prod, sandbox, _objects())
+
+    assert doc["objects"]["deal"]["sandbox_pipeline_values"] == {
+        "pipeline": ["default"],
+        "dealstage": ["s1", "s2"],
+    }
+    assert doc["objects"]["company"]["sandbox_pipeline_values"] == {}
+
+
 def test_discover_schemas_fallback_descriptor_match():
     prod = FakeClient(
         association_labels={
