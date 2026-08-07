@@ -7,10 +7,14 @@ from itertools import permutations
 from pathlib import Path
 from typing import Any
 
-from hubspot_sandbox_refresh.config import ObjectConfig, SCHEMAS_FILE
+from hubspot_sandbox_refresh.config import (
+    MATCH_STRATEGY_UPSERT,
+    ObjectConfig,
+    SCHEMAS_FILE,
+)
 from hubspot_sandbox_refresh.hubspot_client import HubSpotAPIError, HubSpotClient
 from hubspot_sandbox_refresh.logging_utils import get_verbose_logger
-from hubspot_sandbox_refresh.ui import warn
+from hubspot_sandbox_refresh.ui import info
 
 
 class SchemaDiscoveryError(RuntimeError):
@@ -59,6 +63,9 @@ def _props_from_list(properties: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "read_only": bool(
                 prop.get("modificationMetadata", {}).get("readOnlyValue", False)
             ),
+            # batch/upsert's idProperty only matches on unique-value properties, and
+            # fails silently otherwise — see _verify_external_id_properties.
+            "unique": bool(prop.get("hasUniqueValue", prop.get("unique", False))),
         }
         max_length = prop.get("maxLength") or prop.get("max_length")
         if max_length is not None:
@@ -128,9 +135,18 @@ def _build_value_maps(
     return value_maps, unmapped
 
 
-def _build_deal_pipeline_maps(
-    prod_pipelines: list[dict[str, Any]], sandbox_pipelines: list[dict[str, Any]]
-) -> tuple[dict[str, str], dict[str, str]]:
+def _build_pipeline_maps(
+    prod_pipelines: list[dict[str, Any]],
+    sandbox_pipelines: list[dict[str, Any]],
+    pipeline_property: str,
+    stage_property: str,
+) -> dict[str, dict[str, str]]:
+    """Map prod pipeline/stage IDs to sandbox ones by label match.
+
+    Returns {property_name: {prod_id: sandbox_id}} keyed by the object's own pipeline
+    and stage property names (deals use pipeline/dealstage, custom objects use
+    hs_pipeline/hs_pipeline_stage). Properties with nothing to translate are omitted.
+    """
     sandbox_by_label = {
         _normalize_label(p.get("label")): p for p in sandbox_pipelines if p.get("label") and p.get("id")
     }
@@ -166,7 +182,12 @@ def _build_deal_pipeline_maps(
             if sandbox_stage_id and str(prod_stage_id) != str(sandbox_stage_id):
                 stage_map[str(prod_stage_id)] = str(sandbox_stage_id)
 
-    return pipeline_map, stage_map
+    maps: dict[str, dict[str, str]] = {}
+    if pipeline_map:
+        maps[pipeline_property] = pipeline_map
+    if stage_map:
+        maps[stage_property] = stage_map
+    return maps
 
 
 def _resolve_object(
@@ -205,6 +226,7 @@ def _collect_association_types(
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     seen: set[tuple[str, str, int]] = set()
+    unavailable = 0
 
     for from_logical, to_logical in permutations(objects.keys(), 2):
         from_internal = object_mapping[from_logical][side_key]
@@ -212,10 +234,12 @@ def _collect_association_types(
         try:
             labels = client.list_association_labels(from_internal, to_internal)
         except HubSpotAPIError as exc:  # pair may not be legal on this portal
+            # Most object pairs are simply not associable, so this is expected noise;
+            # the per-pair detail goes to the log and only a count is printed.
+            unavailable += 1
             get_verbose_logger().warning(
                 "labels %s->%s unavailable: %s", from_logical, to_logical, exc
             )
-            warn(f"labels {from_logical}->{to_logical} unavailable: {exc}")
             continue
 
         for label in labels:
@@ -237,7 +261,49 @@ def _collect_association_types(
                 }
             )
 
+    if unavailable:
+        portal = getattr(client, "portal_label", side_key)
+        info(
+            f"{portal}: {unavailable} object pair(s) have no association labels "
+            f"(not associable on this portal); see log for detail"
+        )
+
     return sorted(rows, key=lambda x: (x["from_type"], x["to_type"], x["type_id"]))
+
+
+def _verify_external_id_properties(
+    logical: str,
+    cfg: ObjectConfig,
+    resolved_by_portal: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Check that every external-ID property exists in both portals, and — for the
+    upsert match strategy — that it is a unique-value property.
+
+    HubSpot's batch/upsert only matches on unique-value properties and gives no error
+    when the property isn't unique: the lookup just finds nothing and every run creates
+    a fresh duplicate. Catching it here is the difference between a readable abort and
+    silent, cumulative duplication.
+    """
+    problems: list[str] = []
+    for portal, resolved in resolved_by_portal.items():
+        by_name = {p["name"]: p for p in resolved["properties"] if p.get("name")}
+        for prop_name in cfg.external_id_properties:
+            prop = by_name.get(prop_name)
+            if prop is None:
+                problems.append(
+                    f"{logical}: external-ID property '{prop_name}' does not exist in "
+                    f"{portal} ({resolved['internal_name']})"
+                )
+                continue
+            if cfg.match_strategy == MATCH_STRATEGY_UPSERT and not prop.get("unique"):
+                problems.append(
+                    f"{logical}: external-ID property '{prop_name}' is not a unique-value "
+                    f"property in {portal}; batch/upsert silently fails to match on "
+                    f"non-unique properties and would duplicate every record on each run. "
+                    f"Recreate the property with hasUniqueValue=true, or set "
+                    f'match_strategy = "index" for this object.'
+                )
+    return problems
 
 
 def discover_schemas(
@@ -247,30 +313,36 @@ def discover_schemas(
     sandbox_custom = sandbox.list_schemas()
 
     mapping: dict[str, dict[str, Any]] = {}
-    for logical in objects:
+    external_id_problems: list[str] = []
+    for logical, cfg in objects.items():
         prod_resolved = _resolve_object(prod, prod_custom, objects, logical)
         sandbox_resolved = _resolve_object(sandbox, sandbox_custom, objects, logical)
+        external_id_problems.extend(
+            _verify_external_id_properties(
+                logical, cfg, {"prod": prod_resolved, "sandbox": sandbox_resolved}
+            )
+        )
         value_maps, unmapped_value_options = _build_value_maps(
             prod_resolved["properties"], sandbox_resolved["properties"]
         )
 
         extra_mappings: dict[str, dict[str, str]] = {}
         sandbox_pipeline_values: dict[str, list[str]] = {}
-        if logical == "deal":
-            prod_pipelines = prod.list_pipelines("deals")
-            sandbox_pipelines = sandbox.list_pipelines("deals")
-            pipeline_map, stage_map = _build_deal_pipeline_maps(prod_pipelines, sandbox_pipelines)
-            if pipeline_map:
-                extra_mappings["pipeline"] = pipeline_map
-            if stage_map:
-                extra_mappings["dealstage"] = stage_map
-            # The pipelines API is the source of truth for valid pipeline/dealstage
+        if cfg.pipeline_properties:
+            pipeline_property, stage_property = cfg.pipeline_properties
+            # Custom objects use their fully-qualified name here; deals use "deals".
+            prod_pipelines = prod.list_pipelines(prod_resolved["internal_name"])
+            sandbox_pipelines = sandbox.list_pipelines(sandbox_resolved["internal_name"])
+            extra_mappings = _build_pipeline_maps(
+                prod_pipelines, sandbox_pipelines, pipeline_property, stage_property
+            )
+            # The pipelines API is the source of truth for valid pipeline/stage
             # values — the properties API may return those two with no options.
             sandbox_pipeline_values = {
-                "pipeline": sorted(
+                pipeline_property: sorted(
                     {str(p["id"]) for p in sandbox_pipelines if p.get("id")}
                 ),
-                "dealstage": sorted(
+                stage_property: sorted(
                     {
                         str(s["id"])
                         for p in sandbox_pipelines
@@ -289,7 +361,14 @@ def discover_schemas(
             "value_maps": {**value_maps, **extra_mappings},
             "unmapped_value_options": unmapped_value_options,
             "sandbox_pipeline_values": sandbox_pipeline_values,
+            "pipeline_properties": list(cfg.pipeline_properties),
         }
+
+    if external_id_problems:
+        raise SchemaDiscoveryError(
+            "External-ID property problems:\n"
+            + "\n".join(f"- {problem}" for problem in external_id_problems)
+        )
 
     prod_assoc = _collect_association_types(prod, mapping, "prod_internal_name", objects)
     sandbox_assoc = _collect_association_types(sandbox, mapping, "sandbox_internal_name", objects)

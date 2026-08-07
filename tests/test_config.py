@@ -36,11 +36,137 @@ def test_load_objects_config_happy_path(tmp_path):
     deal = objects["deal"]
     assert deal.kind == "native"
     assert deal.native_object_type == "deals"
-    assert deal.external_id_property == "deal_ext_id"
+    # The singular key normalises to a one-element list, so existing config files
+    # keep working untouched.
+    assert deal.external_id_properties == ("deal_ext_id",)
+    assert deal.pipeline_properties == ("pipeline", "dealstage")
+    assert deal.match_strategy == "upsert"
     widget = objects["widget"]
     assert widget.kind == "custom"
     assert widget.custom_label_plural == "Widgets"
+    assert widget.external_id_properties == ("widget_ext_id",)
+    assert widget.pipeline_properties == ()
     assert app_config.max_lengths == {}
+
+
+def test_load_objects_config_accepts_external_id_properties_list(tmp_path):
+    path = _write(
+        tmp_path,
+        """
+        [objects.change_order]
+        file_name = "change_orders.json"
+        external_id_properties = ["request_id", "change_order_id"]
+        kind = "custom"
+        custom_label_plural = "Change Orders"
+        pipeline_properties = ["hs_pipeline", "hs_pipeline_stage"]
+        match_strategy = "index"
+        """,
+    )
+
+    change_order = load_objects_config(path).objects["change_order"]
+
+    assert change_order.external_id_properties == ("request_id", "change_order_id")
+    assert change_order.pipeline_properties == ("hs_pipeline", "hs_pipeline_stage")
+    assert change_order.match_strategy == "index"
+
+
+def test_load_objects_config_rejects_empty_external_id_properties(tmp_path):
+    path = _write(
+        tmp_path,
+        """
+        [objects.widget]
+        file_name = "widgets.json"
+        external_id_properties = []
+        kind = "custom"
+        custom_label_plural = "Widgets"
+        """,
+    )
+
+    with pytest.raises(RuntimeError, match="external_id_properties must not be empty"):
+        load_objects_config(path)
+
+
+def test_load_objects_config_rejects_both_external_id_keys(tmp_path):
+    path = _write(
+        tmp_path,
+        """
+        [objects.widget]
+        file_name = "widgets.json"
+        external_id_property = "widget_ext_id"
+        external_id_properties = ["widget_ext_id"]
+        kind = "custom"
+        custom_label_plural = "Widgets"
+        """,
+    )
+
+    with pytest.raises(RuntimeError, match="not both"):
+        load_objects_config(path)
+
+
+def test_load_objects_config_rejects_duplicate_external_id_properties(tmp_path):
+    path = _write(
+        tmp_path,
+        """
+        [objects.widget]
+        file_name = "widgets.json"
+        external_id_properties = ["a", "a"]
+        kind = "custom"
+        custom_label_plural = "Widgets"
+        """,
+    )
+
+    with pytest.raises(RuntimeError, match="must not repeat a property name"):
+        load_objects_config(path)
+
+
+def test_load_objects_config_explicit_empty_pipeline_properties_disables_pipelines(tmp_path):
+    path = _write(
+        tmp_path,
+        """
+        [objects.deal]
+        file_name = "deals.json"
+        external_id_property = "deal_ext_id"
+        kind = "native"
+        native_object_type = "deals"
+        pipeline_properties = []
+        """,
+    )
+
+    assert load_objects_config(path).objects["deal"].pipeline_properties == ()
+
+
+def test_load_objects_config_rejects_one_sided_pipeline_properties(tmp_path):
+    path = _write(
+        tmp_path,
+        """
+        [objects.widget]
+        file_name = "widgets.json"
+        external_id_property = "widget_ext_id"
+        kind = "custom"
+        custom_label_plural = "Widgets"
+        pipeline_properties = ["hs_pipeline"]
+        """,
+    )
+
+    with pytest.raises(RuntimeError, match="exactly two entries"):
+        load_objects_config(path)
+
+
+def test_load_objects_config_rejects_unknown_match_strategy(tmp_path):
+    path = _write(
+        tmp_path,
+        """
+        [objects.widget]
+        file_name = "widgets.json"
+        external_id_property = "widget_ext_id"
+        kind = "custom"
+        custom_label_plural = "Widgets"
+        match_strategy = "magic"
+        """,
+    )
+
+    with pytest.raises(RuntimeError, match="match_strategy must be one of"):
+        load_objects_config(path)
 
 
 def test_load_objects_config_parses_max_lengths(tmp_path):

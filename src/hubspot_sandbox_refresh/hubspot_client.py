@@ -142,6 +142,12 @@ class HubSpotClient:
             f"Last failure: {last_failure}"
         )
 
+    def get_account_info(self) -> dict[str, Any]:
+        """Portal metadata for the token in use — notably `portalId` and `accountType`
+        (`STANDARD` / `SANDBOX` / `DEVELOPER_TEST`). Used to refuse writes against a
+        production portal."""
+        return self._request("GET", "/account-info/v3/details")
+
     def list_schemas(self) -> list[dict[str, Any]]:
         payload = self._request("GET", "/crm/v3/schemas")
         return payload.get("results", [])
@@ -213,7 +219,7 @@ class HubSpotClient:
                 break
         return results
 
-    def _list_object_ids(self, object_type: str) -> list[str]:
+    def list_object_ids(self, object_type: str) -> list[str]:
         ids: list[str] = []
         after: str | None = None
         while True:
@@ -233,7 +239,7 @@ class HubSpotClient:
     def _list_objects_via_batch_read(
         self, object_type: str, properties: list[str]
     ) -> list[dict[str, Any]]:
-        ids = self._list_object_ids(object_type)
+        ids = self.list_object_ids(object_type)
         results: list[dict[str, Any]] = []
         for chunk in self._chunked(ids, 100):
             payload = self._request(
@@ -273,6 +279,64 @@ class HubSpotClient:
             all_results.extend(payload.get("results", []))
             all_errors.extend(payload.get("errors") or [])
         return all_results, all_errors
+
+    def batch_create(
+        self, object_type: str, records: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Create records. Each record is {"properties": {...}}."""
+        if not records:
+            return [], []
+        all_results: list[dict[str, Any]] = []
+        all_errors: list[dict[str, Any]] = []
+        for chunk in self._chunked(records, 100):
+            payload = self._request(
+                "POST",
+                f"/crm/v3/objects/{object_type}/batch/create",
+                json={"inputs": [{"properties": row["properties"]} for row in chunk]},
+            )
+            all_results.extend(payload.get("results", []))
+            all_errors.extend(payload.get("errors") or [])
+        return all_results, all_errors
+
+    def batch_update(
+        self, object_type: str, records: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Update records by HubSpot internal id. Each record is {"id", "properties"}."""
+        if not records:
+            return [], []
+        all_results: list[dict[str, Any]] = []
+        all_errors: list[dict[str, Any]] = []
+        for chunk in self._chunked(records, 100):
+            payload = self._request(
+                "POST",
+                f"/crm/v3/objects/{object_type}/batch/update",
+                json={
+                    "inputs": [
+                        {"id": str(row["id"]), "properties": row["properties"]} for row in chunk
+                    ]
+                },
+            )
+            all_results.extend(payload.get("results", []))
+            all_errors.extend(payload.get("errors") or [])
+        return all_results, all_errors
+
+    def batch_archive(self, object_type: str, ids: list[str]) -> None:
+        """Archive records by HubSpot internal id.
+
+        HubSpot's archive is a **soft** delete: records land in the recycle bin for
+        ~90 days rather than being destroyed. Archived records do not reserve their
+        unique property values, so a purge followed by a reload works (verified
+        against the sandbox portal, 2026-07-29). The endpoint answers 204 with an
+        empty body, which `_request` returns as `{}`.
+        """
+        if not ids:
+            return
+        for chunk in self._chunked(ids, 100):
+            self._request(
+                "POST",
+                f"/crm/v3/objects/{object_type}/batch/archive",
+                json={"inputs": [{"id": str(value)} for value in chunk]},
+            )
 
     def batch_read_by_id_property(
         self, object_type: str, id_property: str, external_ids: list[str]

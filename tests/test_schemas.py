@@ -4,11 +4,11 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from hubspot_sandbox_refresh.config import ObjectConfig
+from hubspot_sandbox_refresh.config import DEAL_PIPELINE_PROPERTIES, ObjectConfig
 from hubspot_sandbox_refresh.schemas import (
     STALE_SCHEMA_CACHE_DAYS,
     SchemaDiscoveryError,
-    _build_deal_pipeline_maps,
+    _build_pipeline_maps,
     _build_value_maps,
     _normalize_label,
     _relaxed_label_key,
@@ -17,9 +17,23 @@ from hubspot_sandbox_refresh.schemas import (
 )
 
 
+def _id_prop(name, unique=True):
+    return {"name": name, "type": "string", "hasUniqueValue": unique}
+
+
+# Discovery asserts every configured external-ID property exists (and, for the upsert
+# match strategy, is unique) in both portals, so the default fake portal has them.
+DEFAULT_PORTAL_PROPERTIES = {
+    "deals": [_id_prop("deal_ext_id")],
+    "companies": [_id_prop("company_ext_id")],
+}
+
+
 class FakeClient:
+    portal_label = "fake"
+
     def __init__(self, *, properties=None, association_labels=None, pipelines=None, schemas=None):
-        self.properties = properties or {}
+        self.properties = DEFAULT_PORTAL_PROPERTIES if properties is None else properties
         self.association_labels = association_labels or {}
         self.pipelines = pipelines or {}
         self.schemas = schemas or []
@@ -121,10 +135,10 @@ def test_build_value_maps_ignores_non_enumeration_and_missing_sandbox_props():
     assert unmapped == {}
 
 
-# --- _build_deal_pipeline_maps -----------------------------------------------------------------
+# --- _build_pipeline_maps ----------------------------------------------------------------------
 
 
-def test_build_deal_pipeline_maps_matches_by_label():
+def test_build_pipeline_maps_matches_by_label():
     prod_pipelines = [
         {
             "id": "111",
@@ -140,23 +154,37 @@ def test_build_deal_pipeline_maps_matches_by_label():
         }
     ]
 
-    pipeline_map, stage_map = _build_deal_pipeline_maps(prod_pipelines, sandbox_pipelines)
+    maps = _build_pipeline_maps(prod_pipelines, sandbox_pipelines, "pipeline", "dealstage")
 
-    assert pipeline_map == {"111": "222"}
-    assert stage_map == {"10": "20"}
+    assert maps == {"pipeline": {"111": "222"}, "dealstage": {"10": "20"}}
 
 
-def test_build_deal_pipeline_maps_unmatched_pipeline_produces_no_entries():
+def test_build_pipeline_maps_uses_the_given_property_names():
+    prod_pipelines = [
+        {"id": "111", "label": "Sales", "stages": [{"id": "10", "label": "Won"}]}
+    ]
+    sandbox_pipelines = [
+        {"id": "222", "label": "Sales", "stages": [{"id": "20", "label": "Won"}]}
+    ]
+
+    maps = _build_pipeline_maps(
+        prod_pipelines, sandbox_pipelines, "hs_pipeline", "hs_pipeline_stage"
+    )
+
+    assert maps == {
+        "hs_pipeline": {"111": "222"},
+        "hs_pipeline_stage": {"10": "20"},
+    }
+
+
+def test_build_pipeline_maps_unmatched_pipeline_produces_no_entries():
     prod_pipelines = [{"id": "111", "label": "Marketing", "stages": []}]
     sandbox_pipelines = [{"id": "222", "label": "Sales", "stages": []}]
 
-    pipeline_map, stage_map = _build_deal_pipeline_maps(prod_pipelines, sandbox_pipelines)
-
-    assert pipeline_map == {}
-    assert stage_map == {}
+    assert _build_pipeline_maps(prod_pipelines, sandbox_pipelines, "pipeline", "dealstage") == {}
 
 
-def test_build_deal_pipeline_maps_same_ids_produce_no_entries():
+def test_build_pipeline_maps_same_ids_produce_no_entries():
     prod_pipelines = [
         {"id": "1", "label": "Sales", "stages": [{"id": "10", "label": "Won"}]}
     ]
@@ -164,28 +192,26 @@ def test_build_deal_pipeline_maps_same_ids_produce_no_entries():
         {"id": "1", "label": "Sales", "stages": [{"id": "10", "label": "Won"}]}
     ]
 
-    pipeline_map, stage_map = _build_deal_pipeline_maps(prod_pipelines, sandbox_pipelines)
-
-    assert pipeline_map == {}
-    assert stage_map == {}
+    assert _build_pipeline_maps(prod_pipelines, sandbox_pipelines, "pipeline", "dealstage") == {}
 
 
 # --- discover_schemas association-type mapping ------------------------------------------------
 
 
-def _objects():
+def _objects(**deal_overrides):
     return {
         "deal": ObjectConfig(
             logical_name="deal",
             file_name="deals.json",
-            external_id_property="deal_ext_id",
+            external_id_properties=("deal_ext_id",),
             kind="native",
             native_object_type="deals",
+            **deal_overrides,
         ),
         "company": ObjectConfig(
             logical_name="company",
             file_name="companies.json",
-            external_id_property="company_ext_id",
+            external_id_properties=("company_ext_id",),
             kind="native",
             native_object_type="companies",
         ),
@@ -246,13 +272,119 @@ def test_discover_schemas_records_sandbox_pipeline_values():
         }
     )
 
-    doc = discover_schemas(prod, sandbox, _objects())
+    doc = discover_schemas(
+        prod, sandbox, _objects(pipeline_properties=DEAL_PIPELINE_PROPERTIES)
+    )
 
     assert doc["objects"]["deal"]["sandbox_pipeline_values"] == {
         "pipeline": ["default"],
         "dealstage": ["s1", "s2"],
     }
+    # company declares no pipeline properties, so pipeline discovery is skipped for it.
     assert doc["objects"]["company"]["sandbox_pipeline_values"] == {}
+    assert doc["objects"]["company"]["pipeline_properties"] == []
+
+
+def test_discover_schemas_skips_pipeline_discovery_without_pipeline_properties():
+    calls = []
+
+    class _RecordingClient(FakeClient):
+        def list_pipelines(self, object_type):
+            calls.append(object_type)
+            return super().list_pipelines(object_type)
+
+    prod = _RecordingClient()
+    sandbox = _RecordingClient()
+
+    doc = discover_schemas(prod, sandbox, _objects())
+
+    assert calls == []
+    assert doc["objects"]["deal"]["sandbox_pipeline_values"] == {}
+
+
+def test_discover_schemas_maps_custom_object_pipeline_properties():
+    schema = {
+        "labels": {"plural": "Change Orders"},
+        "fullyQualifiedName": "p1_change_orders",
+        "properties": [_id_prop("co_id", unique=False)],
+    }
+    pipelines = {
+        "p1_change_orders": [
+            {
+                "id": "co-pipeline",
+                "label": "Change Orders",
+                "stages": [{"id": "1", "label": "Estimate Pending"}],
+            }
+        ]
+    }
+    sandbox_pipelines = {
+        "p1_change_orders": [
+            {
+                "id": "co-pipeline",
+                "label": "Change Orders",
+                "stages": [{"id": "9", "label": "Estimate Pending"}],
+            }
+        ]
+    }
+    objects = {
+        "change_order": ObjectConfig(
+            logical_name="change_order",
+            file_name="change_orders.json",
+            external_id_properties=("co_id",),
+            kind="custom",
+            custom_label_plural="Change Orders",
+            pipeline_properties=("hs_pipeline", "hs_pipeline_stage"),
+            match_strategy="index",
+        )
+    }
+
+    doc = discover_schemas(
+        FakeClient(schemas=[schema], pipelines=pipelines),
+        FakeClient(schemas=[schema], pipelines=sandbox_pipelines),
+        objects,
+    )
+
+    obj = doc["objects"]["change_order"]
+    assert obj["value_maps"] == {"hs_pipeline_stage": {"1": "9"}}
+    assert obj["sandbox_pipeline_values"] == {
+        "hs_pipeline": ["co-pipeline"],
+        "hs_pipeline_stage": ["9"],
+    }
+
+
+# --- external-ID property verification ---------------------------------------------------------
+
+
+def _properties_with_non_unique_deal_id():
+    return {
+        "deals": [_id_prop("deal_ext_id", unique=False)],
+        "companies": [_id_prop("company_ext_id")],
+    }
+
+
+def test_discover_schemas_aborts_when_external_id_property_is_not_unique():
+    sandbox = FakeClient(properties=_properties_with_non_unique_deal_id())
+
+    with pytest.raises(SchemaDiscoveryError, match="not a unique-value property in sandbox"):
+        discover_schemas(FakeClient(), sandbox, _objects())
+
+
+def test_discover_schemas_aborts_when_external_id_property_is_missing():
+    properties = {"companies": [_id_prop("company_ext_id")]}
+
+    with pytest.raises(SchemaDiscoveryError, match="'deal_ext_id' does not exist in prod"):
+        discover_schemas(FakeClient(properties=properties), FakeClient(), _objects())
+
+
+def test_discover_schemas_allows_non_unique_properties_for_the_index_strategy():
+    properties = _properties_with_non_unique_deal_id()
+    objects = _objects(match_strategy="index")
+
+    doc = discover_schemas(
+        FakeClient(properties=properties), FakeClient(properties=properties), objects
+    )
+
+    assert doc["objects"]["deal"]["prod_internal_name"] == "deals"
 
 
 def test_discover_schemas_fallback_descriptor_match():

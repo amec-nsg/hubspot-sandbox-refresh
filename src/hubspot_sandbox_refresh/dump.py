@@ -10,6 +10,7 @@ from hubspot_sandbox_refresh.config import (
     DATA_DIR,
     GLOBAL_SKIP_PROPERTIES,
     ObjectConfig,
+    pick_external_id,
 )
 from hubspot_sandbox_refresh.hubspot_client import HubSpotClient
 from hubspot_sandbox_refresh.ui import (
@@ -78,7 +79,10 @@ def run_dump(
     started_at = time.monotonic()
     data_dir.mkdir(parents=True, exist_ok=True)
 
-    id_map: dict[str, dict[str, str]] = {logical: {} for logical in objects}
+    # hubspot id -> (id_property, external_id). The key property is carried alongside
+    # the value because an object may have more than one external-ID property, and two
+    # different records can legitimately share a raw ID value across those properties.
+    id_map: dict[str, dict[str, tuple[str, str]]] = {logical: {} for logical in objects}
     object_summaries: list[dict[str, Any]] = []
 
     object_total = len(objects)
@@ -105,15 +109,25 @@ def run_dump(
             for rec in records:
                 hs_id = str(rec.get("id"))
                 props = rec.get("properties", {})
-                ext_id = props.get(cfg.external_id_property)
-                if not ext_id:
+                picked = pick_external_id(props, cfg.external_id_properties)
+                if picked is None:
+                    # No candidate property was set on this record.
                     skipped_missing_external += 1
                     continue
-                ext_id = str(ext_id)
-                id_map[logical][hs_id] = ext_id
+                id_property, ext_id = picked
+                id_map[logical][hs_id] = (id_property, ext_id)
                 output_rows.append(
                     {
                         "external_id": ext_id,
+                        "id_property": id_property,
+                        # From the record envelope, not `properties`: `createdate` and
+                        # `hs_lastmodifieddate` are in GLOBAL_SKIP_PROPERTIES and get
+                        # stripped. Kept outside `properties` so load never writes them
+                        # to the sandbox. `created_at` drives --created-before;
+                        # `updated_at` is free to carry and saves a re-dump if a
+                        # modified-before filter is ever wanted.
+                        "created_at": rec.get("createdAt"),
+                        "updated_at": rec.get("updatedAt"),
                         "properties": _sanitize_properties(props, read_only_names),
                     }
                 )
@@ -144,7 +158,7 @@ def run_dump(
 
     association_started_at = time.monotonic()
     associations: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str, str, int]] = set()
+    seen: set[tuple[str, str, str, str, str, str, int]] = set()
     association_types = schemas_doc.get("association_types", [])
     association_total = max(len(association_types), 1)
 
@@ -170,28 +184,40 @@ def run_dump(
 
             for result in raw_results:
                 from_hs_id = str((result.get("from") or {}).get("id"))
-                from_ext = id_map[from_type].get(from_hs_id)
-                if not from_ext:
+                from_key = id_map[from_type].get(from_hs_id)
+                if not from_key:
                     continue
+                from_id_property, from_ext = from_key
                 for target in _parse_association_targets(result):
                     to_hs_id = _target_id(target)
                     if not to_hs_id:
                         continue
-                    to_ext = id_map[to_type].get(to_hs_id)
-                    if not to_ext:
+                    to_key = id_map[to_type].get(to_hs_id)
+                    if not to_key:
                         continue
+                    to_id_property, to_ext = to_key
                     target_type_ids = _target_type_ids(target)
                     if target_type_ids and prod_type_id not in target_type_ids:
                         continue
-                    dedupe_key = (from_type, from_ext, to_type, to_ext, sandbox_type_id)
+                    dedupe_key = (
+                        from_type,
+                        from_id_property,
+                        from_ext,
+                        to_type,
+                        to_id_property,
+                        to_ext,
+                        sandbox_type_id,
+                    )
                     if dedupe_key in seen:
                         continue
                     seen.add(dedupe_key)
                     associations.append(
                         {
                             "from_type": from_type,
+                            "from_id_property": from_id_property,
                             "from_ext_id": from_ext,
                             "to_type": to_type,
+                            "to_id_property": to_id_property,
                             "to_ext_id": to_ext,
                             "type_id": sandbox_type_id,
                             "category": category,

@@ -25,6 +25,28 @@ external_id_property = "your_management_office_external_id_property"
 kind = "custom"
 custom_label_plural = "Your Other Custom Object Plural Label"
 
+# A custom object whose records carry one of two external IDs (the object represents
+# two entities in the external system), and which has its own pipeline.
+[objects.change_order]
+file_name = "change_orders.json"
+# Ordered by preference: the first property set on a record supplies its key, and
+# that choice must stay stable for the record's whole life. List the property that
+# is set at creation and never cleared first.
+external_id_properties = [
+  "your_first_choice_external_id_property",
+  "your_fallback_external_id_property",
+]
+kind = "custom"
+custom_label_plural = "Your Third Custom Object Plural Label"
+# Custom objects name their pipeline properties hs_pipeline / hs_pipeline_stage.
+# Omit this key for objects without a pipeline; deals default to
+# ["pipeline", "dealstage"].
+pipeline_properties = ["hs_pipeline", "hs_pipeline_stage"]
+# "upsert" (default) requires every external-ID property to be a unique-value
+# property in both portals. "index" reads the sandbox once and does
+# batch/update + batch/create instead — use it when the ID properties are not unique.
+match_strategy = "index"
+
 # Optional: property max lengths not exposed by the HubSpot schemas API but still
 # enforced by the upsert endpoint. Uncomment and adjust as needed.
 # [max_lengths]

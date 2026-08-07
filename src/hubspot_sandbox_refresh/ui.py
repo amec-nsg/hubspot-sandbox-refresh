@@ -159,6 +159,7 @@ def print_load_summary(summary: dict[str, Any]) -> None:
             row["resolved_ids"],
             row["translated_rows"],
             row.get("created_options", 0),
+            row.get("skipped_cutoff", 0),
             row.get("skipped_unmapped_pipeline", 0),
             row.get("failed", 0),
             format_duration(row["elapsed_seconds"]),
@@ -171,6 +172,7 @@ def print_load_summary(summary: dict[str, Any]) -> None:
             f"{summary['associations']['groups']} group(s)",
             summary["associations"]["rows"],
             f"skipped={summary['associations']['skipped']}",
+            "-",
             "-",
             "-",
             "-",
@@ -187,12 +189,34 @@ def print_load_summary(summary: dict[str, Any]) -> None:
             "Resolved IDs",
             "Translated",
             "New Options",
+            "Skipped Cutoff",
             "Skipped Pipeline",
             "Failed",
             "Time",
         ],
         object_rows,
         style="green",
+    )
+
+
+def print_purge_summary(summary: dict[str, Any]) -> None:
+    _stdout_console().print()
+    rows = [
+        [
+            row["object"],
+            row["target"],
+            row["found"],
+            row["archived"],
+            format_duration(row["elapsed_seconds"]),
+        ]
+        for row in summary["objects"]
+    ]
+    title = "Purge summary (dry run — nothing archived)" if summary.get("dry_run") else "Purge summary"
+    print_summary_table(
+        title,
+        ["Object", "Target", "Found", "Archived", "Time"],
+        rows,
+        style="yellow",
     )
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -9,12 +10,16 @@ from hubspot_sandbox_refresh.config import (
     CALCULATED_PREFIXES,
     DATA_DIR,
     GLOBAL_SKIP_PROPERTIES,
+    MATCH_STRATEGY_INDEX,
     ObjectConfig,
+    parse_iso_datetime,
+    pick_external_id,
 )
 from hubspot_sandbox_refresh.hubspot_client import HubSpotAPIError, HubSpotClient
 from hubspot_sandbox_refresh.logging_utils import get_verbose_logger
 from hubspot_sandbox_refresh.schemas import _props_from_list
 from hubspot_sandbox_refresh.ui import (
+    info,
     make_progress,
     print_load_summary,
     progress_info,
@@ -53,6 +58,38 @@ def _strip_skipped_properties(rows: list[dict]) -> set[str]:
                 del props[key]
                 stripped.add(key)
     return stripped
+
+
+def _drop_rows_created_after(
+    rows: list[dict], cutoff: datetime, file_name: str
+) -> tuple[list[dict], int]:
+    """Keep only rows created strictly before `cutoff`.
+
+    Errors rather than filtering when a row has no usable `created_at`: silently
+    dropping every row (or none) is far worse than stopping. Data files dumped before
+    cut-off support existed carry no timestamp at all, hence the re-dump message.
+    """
+    kept: list[dict] = []
+    skipped = 0
+    for row in rows:
+        raw = row.get("created_at")
+        if raw is None or raw == "":
+            raise RuntimeError(
+                f"{file_name} has no created_at field — it predates cut-off support. "
+                f"Re-run `hubspot-sandbox-refresh dump` before using --created-before."
+            )
+        try:
+            created_at = parse_iso_datetime(str(raw))
+        except ValueError as exc:
+            raise RuntimeError(
+                f"{file_name}: could not parse created_at {raw!r} on external_id="
+                f"{row.get('external_id')!r}"
+            ) from exc
+        if created_at < cutoff:
+            kept.append(row)
+        else:
+            skipped += 1
+    return kept, skipped
 
 
 def _translate_row_values(
@@ -114,23 +151,21 @@ def _truncate_overlong_string_values(
     return truncated
 
 
-_PIPELINE_STAGE_PROPERTY_NAMES = {"pipeline", "dealstage"}
-
-
 def _drop_rows_with_unmapped_pipeline_or_stage(
     rows: list[dict],
     sandbox_props: list[dict[str, Any]],
+    pipeline_properties: set[str],
     pipeline_values: dict[str, list[str]] | None = None,
 ) -> tuple[list[dict], int, dict[str, set[str]]]:
     valid_values_by_prop = {
         prop["name"]: {str(opt.get("value")) for opt in prop.get("options", [])}
         for prop in sandbox_props
-        if prop.get("name") in _PIPELINE_STAGE_PROPERTY_NAMES and prop.get("type") == "enumeration"
+        if prop.get("name") in pipeline_properties and prop.get("type") == "enumeration"
     }
     # The pipelines API (captured at schema discovery) is authoritative — the
-    # properties API may return pipeline/dealstage with an empty options list.
+    # properties API may return the pipeline/stage properties with empty options.
     for prop_name, values in (pipeline_values or {}).items():
-        if prop_name in _PIPELINE_STAGE_PROPERTY_NAMES and values:
+        if prop_name in pipeline_properties and values:
             valid_values_by_prop[prop_name] = {str(value) for value in values}
     # An empty valid set means we have no data for that property, not that every
     # value is invalid — skip validation rather than skipping every row.
@@ -160,14 +195,14 @@ def _drop_rows_with_unmapped_pipeline_or_stage(
 
 
 def _collect_missing_enum_values(
-    rows: list[dict], sandbox_props: list[dict[str, Any]]
+    rows: list[dict], sandbox_props: list[dict[str, Any]], pipeline_properties: set[str]
 ) -> dict[str, set[str]]:
     valid_values_by_prop = {
         prop["name"]: {str(opt.get("value")) for opt in prop.get("options", [])}
         for prop in sandbox_props
         if prop.get("name")
         and prop.get("type") == "enumeration"
-        and prop["name"] not in _PIPELINE_STAGE_PROPERTY_NAMES
+        and prop["name"] not in pipeline_properties
     }
     missing: dict[str, set[str]] = {}
 
@@ -192,6 +227,7 @@ def _create_missing_enum_options(
     rows: list[dict],
     sandbox_props: list[dict[str, Any]],
     prod_props: list[dict[str, Any]],
+    pipeline_properties: set[str],
     dry_run: bool = False,
 ) -> dict[str, list[str]]:
     """Create sandbox enum options for prod values used in the data but missing there.
@@ -200,11 +236,13 @@ def _create_missing_enum_options(
     prod option's label when one exists, falling back to the raw value. Mutates
     sandbox_props in place so downstream validation accepts the new values.
 
-    pipeline/dealstage are excluded — pipelines must pre-exist. Properties whose
-    options are read-only in the sandbox are skipped with a warning; their values
-    fall through to the usual drop logic. Returns {property_name: [values created]}.
+    The object's pipeline/stage properties are excluded — pipelines and their stages
+    must pre-exist, and PATCHing stage IDs onto the property as enum options would
+    not create them. Properties whose options are read-only in the sandbox are skipped
+    with a warning; their values fall through to the usual drop logic.
+    Returns {property_name: [values created]}.
     """
-    missing = _collect_missing_enum_values(rows, sandbox_props)
+    missing = _collect_missing_enum_values(rows, sandbox_props, pipeline_properties)
     if not missing:
         return {}
 
@@ -287,9 +325,9 @@ def _create_missing_enum_options(
 
 
 def _drop_invalid_enum_values(
-    rows: list[dict], sandbox_props: list[dict[str, Any]]
+    rows: list[dict], sandbox_props: list[dict[str, Any]], pipeline_properties: set[str]
 ) -> dict[str, set[str]]:
-    # pipeline/dealstage are validated (and rows skipped) by
+    # Pipeline/stage properties are validated (and rows skipped) by
     # _drop_rows_with_unmapped_pipeline_or_stage; dropping just the value here
     # would silently land the row in HubSpot's default pipeline.
     valid_values_by_prop = {
@@ -297,7 +335,7 @@ def _drop_invalid_enum_values(
         for prop in sandbox_props
         if prop.get("name")
         and prop.get("type") == "enumeration"
-        and prop["name"] not in _PIPELINE_STAGE_PROPERTY_NAMES
+        and prop["name"] not in pipeline_properties
     }
     invalid: dict[str, set[str]] = {}
 
@@ -326,6 +364,151 @@ def _drop_invalid_enum_values(
     return invalid
 
 
+def _row_key(row: dict, cfg: ObjectConfig) -> tuple[str, str]:
+    """(id_property, external_id) for a dumped row.
+
+    Rows dumped before external_id_properties existed carry no id_property; they were
+    keyed on the object's only external-ID property, which is now the first entry.
+    """
+    id_property = row.get("id_property") or cfg.external_id_properties[0]
+    return str(id_property), str(row["external_id"])
+
+
+def _group_rows_by_id_property(
+    rows: list[dict], cfg: ObjectConfig
+) -> dict[str, list[dict]]:
+    """batch/upsert takes exactly one idProperty per call, so rows keyed on different
+    properties have to be issued as separate batches."""
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(_row_key(row, cfg)[0], []).append(row)
+    return groups
+
+
+def _upsert_rows(
+    sandbox: HubSpotClient,
+    logical: str,
+    internal_name: str,
+    rows: list[dict],
+    cfg: ObjectConfig,
+    progress: Any,
+) -> tuple[dict[tuple[str, str], str], int]:
+    """Match by HubSpot's batch/upsert, one call per external-ID property in use."""
+    resolved: dict[tuple[str, str], str] = {}
+    failed = 0
+
+    for id_property, group in _group_rows_by_id_property(rows, cfg).items():
+        results, errors = sandbox.batch_upsert(internal_name, group, id_property)
+        failed += len(errors)
+        _warn_batch_errors(f"{logical} upsert ({id_property})", errors)
+
+        for rec in results:
+            rec_id = rec.get("id")
+            ext_id = (rec.get("properties") or {}).get(id_property)
+            if rec_id and ext_id:
+                resolved[(id_property, str(ext_id))] = str(rec_id)
+
+        missing = [
+            str(row["external_id"])
+            for row in group
+            if (id_property, str(row["external_id"])) not in resolved
+        ]
+        if missing:
+            progress_info(
+                progress,
+                f"{logical}: upsert response missing {len(missing)} IDs, resolving via "
+                f"batch read by {id_property}",
+            )
+            for rec in sandbox.batch_read_by_id_property(internal_name, id_property, missing):
+                rec_id = rec.get("id")
+                ext_id = (rec.get("properties") or {}).get(id_property)
+                if rec_id and ext_id:
+                    resolved[(id_property, str(ext_id))] = str(rec_id)
+
+    return resolved, failed
+
+
+def _build_sandbox_index(
+    sandbox: HubSpotClient, internal_name: str, id_properties: tuple[str, ...]
+) -> dict[tuple[str, str], str]:
+    """Read every sandbox record once and index it by (id_property, external_id)."""
+    index: dict[tuple[str, str], str] = {}
+    for rec in sandbox.list_objects(internal_name, list(id_properties)):
+        rec_id = rec.get("id")
+        if rec_id is None:
+            continue
+        picked = pick_external_id(rec.get("properties") or {}, id_properties)
+        if picked is None:
+            continue
+        index[picked] = str(rec_id)
+    return index
+
+
+def _update_or_create_rows(
+    sandbox: HubSpotClient,
+    logical: str,
+    internal_name: str,
+    rows: list[dict],
+    cfg: ObjectConfig,
+    progress: Any,
+    dry_run: bool = False,
+) -> tuple[dict[tuple[str, str], str], int, int, int]:
+    """Match against an index of the sandbox, then batch/update or batch/create.
+
+    Used when the external-ID properties are not unique-value properties, where
+    batch/upsert's idProperty lookup silently matches nothing and duplicates every
+    record. Internal IDs carry no uniqueness requirement, so this sidesteps that;
+    it costs one extra pass over the sandbox object (paginated at 100/page).
+
+    Returns (resolved ids, failed count, updated count, created count).
+    """
+    index = _build_sandbox_index(sandbox, internal_name, cfg.external_id_properties)
+
+    resolved: dict[tuple[str, str], str] = {}
+    update_inputs: list[dict[str, Any]] = []
+    create_inputs: list[dict[str, Any]] = []
+    for row in rows:
+        key = _row_key(row, cfg)
+        properties = row.get("properties") or {}
+        sandbox_id = index.get(key)
+        if sandbox_id:
+            update_inputs.append({"id": sandbox_id, "properties": properties})
+            resolved[key] = sandbox_id
+        else:
+            create_inputs.append({"properties": properties})
+
+    progress_info(
+        progress,
+        f"{logical}: matched {len(update_inputs)} of {len(rows)} row(s) against "
+        f"{len(index)} indexed sandbox record(s); "
+        + ("would create" if dry_run else "creating")
+        + f" {len(create_inputs)}",
+    )
+    if dry_run:
+        return resolved, 0, len(update_inputs), len(create_inputs)
+
+    failed = 0
+    _, update_errors = sandbox.batch_update(internal_name, update_inputs)
+    failed += len(update_errors)
+    # A failed update leaves the sandbox record in place, so its id stays valid for
+    # associations; only the property values are stale.
+    _warn_batch_errors(f"{logical} update", update_errors)
+
+    create_results, create_errors = sandbox.batch_create(internal_name, create_inputs)
+    failed += len(create_errors)
+    _warn_batch_errors(f"{logical} create", create_errors)
+    for rec in create_results:
+        rec_id = rec.get("id")
+        # Re-derive the key from the created record's own properties using the same
+        # preference order the dump used, so a row keyed on the fallback property
+        # can't be registered under the preferred one.
+        picked = pick_external_id(rec.get("properties") or {}, cfg.external_id_properties)
+        if rec_id and picked:
+            resolved[picked] = str(rec_id)
+
+    return resolved, failed, len(update_inputs), len(create_results)
+
+
 def run_load(
     sandbox: HubSpotClient,
     schemas_doc: dict,
@@ -333,9 +516,12 @@ def run_load(
     max_lengths: dict[str, int],
     data_dir: Path = DATA_DIR,
     dry_run: bool = False,
+    created_before: datetime | None = None,
 ) -> dict[str, Any]:
     started_at = time.monotonic()
-    ext_to_hs: dict[str, dict[str, str]] = {logical: {} for logical in objects}
+    # Keyed by (id_property, external_id): objects can have more than one external-ID
+    # property, and the same raw value may identify different records under each.
+    ext_to_hs: dict[str, dict[tuple[str, str], str]] = {logical: {} for logical in objects}
     object_summaries: list[dict[str, Any]] = []
 
     object_total = len(objects)
@@ -347,6 +533,7 @@ def run_load(
             obj_schema = schemas_doc["objects"][logical]
             internal_name = obj_schema["sandbox_internal_name"]
             value_maps = obj_schema.get("value_maps", {})
+            pipeline_properties = set(cfg.pipeline_properties)
             file_path = data_dir / cfg.file_name
             rows = _read_json(file_path)
 
@@ -359,6 +546,20 @@ def run_load(
                     progress,
                     f"{logical}: stripped always-skip properties still present in the data "
                     f"file (stale dump): {', '.join(sorted(stripped_props))}",
+                )
+
+            # Before any translation or enum work: no point translating rows about to
+            # be discarded, and it keeps _create_missing_enum_options from creating
+            # options only needed by excluded rows.
+            skipped_cutoff = 0
+            if created_before is not None:
+                rows, skipped_cutoff = _drop_rows_created_after(
+                    rows, created_before, cfg.file_name
+                )
+                progress_info(
+                    progress,
+                    f"{logical}: skipped {skipped_cutoff} row(s) created on or after "
+                    f"{created_before.isoformat()}; {len(rows)} row(s) remain",
                 )
 
             translated_count = 0
@@ -401,7 +602,10 @@ def run_load(
 
             rows, skipped_unmapped_pipeline, invalid_pipeline_values = (
                 _drop_rows_with_unmapped_pipeline_or_stage(
-                    rows, sandbox_props, obj_schema.get("sandbox_pipeline_values")
+                    rows,
+                    sandbox_props,
+                    pipeline_properties,
+                    obj_schema.get("sandbox_pipeline_values"),
                 )
             )
             for prop_name, values in invalid_pipeline_values.items():
@@ -414,7 +618,7 @@ def run_load(
             if skipped_unmapped_pipeline:
                 warn(
                     f"{logical}: skipped {skipped_unmapped_pipeline} row(s) with an unmapped "
-                    f"pipeline/dealstage value"
+                    f"pipeline/stage value"
                 )
 
             created_options = _create_missing_enum_options(
@@ -424,6 +628,7 @@ def run_load(
                 rows,
                 sandbox_props,
                 obj_schema.get("properties", []),
+                pipeline_properties,
                 dry_run=dry_run,
             )
             created_option_count = sum(len(values) for values in created_options.values())
@@ -437,7 +642,9 @@ def run_load(
                     + f" {len(created_values)} missing enum option(s) in sandbox: {preview}{extra}",
                 )
 
-            invalid_enum_values = _drop_invalid_enum_values(rows, sandbox_props)
+            invalid_enum_values = _drop_invalid_enum_values(
+                rows, sandbox_props, pipeline_properties
+            )
             for prop_name, values in invalid_enum_values.items():
                 preview = ", ".join(sorted(values)[:5])
                 extra = "" if len(values) <= 5 else f" (+{len(values) - 5} more)"
@@ -447,35 +654,25 @@ def run_load(
                 )
 
             failed_count = 0
-            if dry_run:
+            updated_count = 0
+            created_count = 0
+            if cfg.match_strategy == MATCH_STRATEGY_INDEX:
+                resolved, failed_count, updated_count, created_count = _update_or_create_rows(
+                    sandbox, logical, internal_name, rows, cfg, progress, dry_run=dry_run
+                )
+                if dry_run:
+                    # No writes happened, so nothing new has a sandbox id; stand in
+                    # the external id so association counts stay meaningful.
+                    resolved = {_row_key(row, cfg): str(row["external_id"]) for row in rows}
+                ext_to_hs[logical].update(resolved)
+            elif dry_run:
                 for row in rows:
-                    ext_to_hs[logical][str(row["external_id"])] = str(row["external_id"])
+                    ext_to_hs[logical][_row_key(row, cfg)] = str(row["external_id"])
             else:
-                results, errors = sandbox.batch_upsert(internal_name, rows, cfg.external_id_property)
-                failed_count = len(errors)
-                _warn_batch_errors(f"{logical} upsert", errors)
-
-                for rec in results:
-                    rec_id = rec.get("id")
-                    ext_id = (rec.get("properties") or {}).get(cfg.external_id_property)
-                    if rec_id and ext_id:
-                        ext_to_hs[logical][str(ext_id)] = str(rec_id)
-
-                missing = [r["external_id"] for r in rows if r["external_id"] not in ext_to_hs[logical]]
-                if missing:
-                    progress_info(
-                        progress,
-                        f"{logical}: upsert response missing {len(missing)} IDs, resolving via "
-                        f"batch read by {cfg.external_id_property}",
-                    )
-                    fallback = sandbox.batch_read_by_id_property(
-                        internal_name, cfg.external_id_property, missing
-                    )
-                    for rec in fallback:
-                        rec_id = rec.get("id")
-                        ext_id = (rec.get("properties") or {}).get(cfg.external_id_property)
-                        if rec_id and ext_id:
-                            ext_to_hs[logical][str(ext_id)] = str(rec_id)
+                resolved, failed_count = _upsert_rows(
+                    sandbox, logical, internal_name, rows, cfg, progress
+                )
+                ext_to_hs[logical].update(resolved)
 
             if progress is not None and task_id is not None:
                 progress.advance(task_id)
@@ -509,7 +706,10 @@ def run_load(
                     "resolved_ids": len(ext_to_hs[logical]),
                     "translated_rows": translated_count,
                     "created_options": created_option_count,
+                    "updated_records": updated_count,
+                    "created_records": created_count,
                     "failed": failed_count,
+                    "skipped_cutoff": skipped_cutoff,
                     "skipped_unmapped_pipeline": skipped_unmapped_pipeline,
                     "elapsed_seconds": time.monotonic() - object_started_at,
                 }
@@ -533,8 +733,18 @@ def run_load(
     for row in assoc_rows:
         from_type = row["from_type"]
         to_type = row["to_type"]
-        from_id = ext_to_hs[from_type].get(row["from_ext_id"])
-        to_id = ext_to_hs[to_type].get(row["to_ext_id"])
+        # Associations dumped before external_id_properties existed carry no
+        # *_id_property; those rows were keyed on the object's only such property.
+        from_key = (
+            str(row.get("from_id_property") or objects[from_type].external_id_properties[0]),
+            str(row["from_ext_id"]),
+        )
+        to_key = (
+            str(row.get("to_id_property") or objects[to_type].external_id_properties[0]),
+            str(row["to_ext_id"]),
+        )
+        from_id = ext_to_hs[from_type].get(from_key)
+        to_id = ext_to_hs[to_type].get(to_key)
         if not from_id or not to_id:
             skipped += 1
             continue
@@ -562,6 +772,11 @@ def run_load(
             }
         )
 
+    if created_before is not None and skipped:
+        info(
+            f"associations: {skipped} row(s) skipped because one side was excluded by "
+            f"--created-before; a high count here is expected with a cut-off active"
+        )
     if skipped_invalid_type:
         warn(
             f"associations: skipped {skipped_invalid_type} row(s) whose type_id is not valid "
