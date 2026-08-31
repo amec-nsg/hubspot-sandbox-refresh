@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from hubspot_sandbox_refresh.config import (
+    EXTERNAL_ID_SOURCE_RECORD_ID,
     MATCH_STRATEGY_UPSERT,
     ObjectConfig,
     SCHEMAS_FILE,
@@ -283,9 +284,14 @@ def _verify_external_id_properties(
     when the property isn't unique: the lookup just finds nothing and every run creates
     a fresh duplicate. Catching it here is the difference between a readable abort and
     silent, cumulative duplication.
+
+    With external_id_source = "record_id" the ID property carries the prod record's
+    HubSpot ID and exists only in the sandbox, so the prod portal is not checked.
     """
     problems: list[str] = []
     for portal, resolved in resolved_by_portal.items():
+        if portal == "prod" and cfg.external_id_source == EXTERNAL_ID_SOURCE_RECORD_ID:
+            continue
         by_name = {p["name"]: p for p in resolved["properties"] if p.get("name")}
         for prop_name in cfg.external_id_properties:
             prop = by_name.get(prop_name)

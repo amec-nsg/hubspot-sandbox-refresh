@@ -9,6 +9,7 @@ from typing import Any
 from hubspot_sandbox_refresh.config import (
     CALCULATED_PREFIXES,
     DATA_DIR,
+    EXTERNAL_ID_SOURCE_RECORD_ID,
     GLOBAL_SKIP_PROPERTIES,
     MATCH_STRATEGY_INDEX,
     ObjectConfig,
@@ -45,6 +46,22 @@ def _read_json(path: Path):
             f"Missing required file: {path}. Run `hubspot-sandbox-refresh dump` first."
         )
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _inject_record_id_property(rows: list[dict], cfg: ObjectConfig) -> None:
+    """For external_id_source = "record_id" objects, write each row's key (the prod
+    record's HubSpot ID) into the sandbox-only ID property.
+
+    batch/upsert would set the property from the `id` field on create anyway, but
+    setting it explicitly also covers batch/update and keeps the index strategy and
+    dry-run row contents honest.
+    """
+    if cfg.external_id_source != EXTERNAL_ID_SOURCE_RECORD_ID:
+        return
+    id_property = cfg.external_id_properties[0]
+    for row in rows:
+        props = row.setdefault("properties", {})
+        props[id_property] = str(row["external_id"])
 
 
 def _strip_skipped_properties(rows: list[dict]) -> set[str]:
@@ -517,18 +534,33 @@ def run_load(
     data_dir: Path = DATA_DIR,
     dry_run: bool = False,
     created_before: datetime | None = None,
+    only: set[str] | None = None,
 ) -> dict[str, Any]:
+    """Load data/*.json into the sandbox, then create associations.
+
+    `only` (from --only) limits which objects are written. The full `objects` dict is
+    still required: associations between a loaded object and one that already exists
+    in the sandbox from an earlier run are resolved by reading (never writing) the
+    excluded object's external-ID index — see the association phase below.
+    """
     started_at = time.monotonic()
     # Keyed by (id_property, external_id): objects can have more than one external-ID
     # property, and the same raw value may identify different records under each.
     ext_to_hs: dict[str, dict[tuple[str, str], str]] = {logical: {} for logical in objects}
     object_summaries: list[dict[str, Any]] = []
 
-    object_total = len(objects)
+    selected = objects if only is None else {k: v for k, v in objects.items() if k in only}
+    if only is not None:
+        excluded_note = ", ".join(sorted(set(objects) - set(selected))) or "none"
+        info(
+            f"--only: loading {', '.join(sorted(selected))}; not loading: {excluded_note}"
+        )
+
+    object_total = len(selected)
     with make_progress(total=object_total) as progress:
         task_id = None if progress is None else progress.add_task("Loading objects", total=object_total)
 
-        for index, (logical, cfg) in enumerate(objects.items(), start=1):
+        for index, (logical, cfg) in enumerate(selected.items(), start=1):
             object_started_at = time.monotonic()
             obj_schema = schemas_doc["objects"][logical]
             internal_name = obj_schema["sandbox_internal_name"]
@@ -540,6 +572,7 @@ def run_load(
             if progress is not None and task_id is not None:
                 progress.update(task_id, description=f"Loading {logical} into {internal_name}")
 
+            _inject_record_id_property(rows, cfg)
             stripped_props = _strip_skipped_properties(rows)
             if stripped_props:
                 progress_info(
@@ -718,6 +751,44 @@ def run_load(
     association_started_at = time.monotonic()
     assoc_rows = _read_json(data_dir / "associations.json")
 
+    # With --only, associations are still created between a loaded object and one that
+    # already exists in the sandbox from an earlier run: rows touching at least one
+    # loaded object are kept, and each referenced-but-not-loaded object's sandbox
+    # records are read once (never written) to resolve that side's IDs. Rows touching
+    # no loaded object at all are out of this run's scope entirely.
+    skipped_unselected = 0
+    if only is not None:
+        kept_rows = [
+            row
+            for row in assoc_rows
+            if row["from_type"] in selected or row["to_type"] in selected
+        ]
+        skipped_unselected = len(assoc_rows) - len(kept_rows)
+        assoc_rows = kept_rows
+        if skipped_unselected:
+            info(
+                f"associations: {skipped_unselected} row(s) between objects outside "
+                f"--only excluded"
+            )
+        referenced_excluded = sorted(
+            {
+                logical
+                for row in assoc_rows
+                for logical in (row["from_type"], row["to_type"])
+                if logical in objects and logical not in selected
+            }
+        )
+        for logical in referenced_excluded:
+            internal_name = schemas_doc["objects"][logical]["sandbox_internal_name"]
+            resolved_index = _build_sandbox_index(
+                sandbox, internal_name, objects[logical].external_id_properties
+            )
+            ext_to_hs[logical].update(resolved_index)
+            info(
+                f"{logical}: not loaded this run; resolved {len(resolved_index)} existing "
+                f"sandbox record(s) by external ID for associations (read-only)"
+            )
+
     create_rows_by_pair: dict[tuple[str, str], list[dict]] = {}
     skipped = 0
     skipped_invalid_type = 0
@@ -829,6 +900,7 @@ def run_load(
             "groups": groups,
             "skipped": skipped,
             "skipped_invalid_type": skipped_invalid_type,
+            "skipped_unselected": skipped_unselected,
             "failed": failed_associations,
             "elapsed_seconds": time.monotonic() - association_started_at,
         },

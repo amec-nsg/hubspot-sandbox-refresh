@@ -259,3 +259,113 @@ def test_load_objects_config_custom_without_label_plural(tmp_path):
     )
     with pytest.raises(RuntimeError, match="custom_label_plural is required"):
         load_objects_config(path)
+
+
+def test_load_objects_config_record_id_source(tmp_path):
+    path = _write(
+        tmp_path,
+        """
+        [objects.ticket]
+        file_name = "tickets.json"
+        external_id_source = "record_id"
+        external_id_property = "prod_object_id"
+        kind = "native"
+        native_object_type = "tickets"
+        pipeline_properties = ["hs_pipeline", "hs_pipeline_stage"]
+        """,
+    )
+
+    ticket = load_objects_config(path).objects["ticket"]
+
+    assert ticket.external_id_source == "record_id"
+    assert ticket.external_id_properties == ("prod_object_id",)
+
+
+def test_load_objects_config_external_id_source_defaults_to_properties(tmp_path):
+    path = _write(
+        tmp_path,
+        """
+        [objects.deal]
+        file_name = "deals.json"
+        external_id_property = "deal_ext_id"
+        kind = "native"
+        native_object_type = "deals"
+        """,
+    )
+
+    assert load_objects_config(path).objects["deal"].external_id_source == "properties"
+
+
+def test_load_objects_config_rejects_unknown_external_id_source(tmp_path):
+    path = _write(
+        tmp_path,
+        """
+        [objects.ticket]
+        file_name = "tickets.json"
+        external_id_source = "portal_id"
+        external_id_property = "prod_object_id"
+        kind = "native"
+        native_object_type = "tickets"
+        """,
+    )
+
+    with pytest.raises(RuntimeError, match="external_id_source must be one of"):
+        load_objects_config(path)
+
+
+def test_load_objects_config_record_id_requires_single_external_id_property(tmp_path):
+    path = _write(
+        tmp_path,
+        """
+        [objects.ticket]
+        file_name = "tickets.json"
+        external_id_source = "record_id"
+        external_id_properties = ["prod_object_id", "other_id"]
+        kind = "native"
+        native_object_type = "tickets"
+        """,
+    )
+
+    with pytest.raises(RuntimeError, match="exactly one external-ID property"):
+        load_objects_config(path)
+
+
+# --- resolve_only ---------------------------------------------------------------------------
+
+
+def _dummy_objects():
+    # resolve_only only looks at the keys.
+    return {"deal": object(), "ticket": object(), "company": object()}
+
+
+def test_resolve_only_absent_flag_means_no_filter():
+    from hubspot_sandbox_refresh.config import resolve_only
+
+    assert resolve_only(_dummy_objects(), None) is None
+    assert resolve_only(_dummy_objects(), []) is None
+
+
+def test_resolve_only_accepts_repeats_and_comma_lists():
+    from hubspot_sandbox_refresh.config import resolve_only
+
+    assert resolve_only(_dummy_objects(), ["ticket"]) == {"ticket"}
+    assert resolve_only(_dummy_objects(), ["ticket,deal", "company"]) == {
+        "ticket",
+        "deal",
+        "company",
+    }
+
+
+def test_resolve_only_rejects_unknown_names():
+    from hubspot_sandbox_refresh.config import resolve_only
+
+    with pytest.raises(RuntimeError, match="tickets"):
+        # Plural typo of a valid name: must fail loudly, not load everything.
+        resolve_only(_dummy_objects(), ["tickets"])
+
+
+def test_resolve_only_rejects_blank_values():
+    from hubspot_sandbox_refresh.config import resolve_only
+
+    with pytest.raises(RuntimeError, match="named no objects"):
+        resolve_only(_dummy_objects(), [" , "])

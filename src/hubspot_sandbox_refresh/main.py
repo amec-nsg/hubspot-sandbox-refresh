@@ -17,6 +17,7 @@ from hubspot_sandbox_refresh.config import (
     DATA_DIR,
     load_objects_config,
     parse_cutoff,
+    resolve_only,
 )
 from hubspot_sandbox_refresh.dump import run_dump
 from hubspot_sandbox_refresh.hubspot_client import HubSpotClient
@@ -140,6 +141,18 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--only",
+        action="append",
+        metavar="OBJECT",
+        help=(
+            "Limit purge and load to these configured objects (logical names; repeat "
+            "the flag or comma-separate). The dump of a full run still covers every "
+            "object — associations to objects outside --only are resolved by reading "
+            "the sandbox records that already exist there. Not valid with the `dump` "
+            "or `schemas` commands."
+        ),
+    )
+    parser.add_argument(
         "--print-json",
         action="store_true",
         help="With the `schemas` command, also print the full schema mapping JSON to stdout",
@@ -151,6 +164,14 @@ def parse_args() -> argparse.Namespace:
         parser.error(
             f"--purge cannot be combined with the `{args.command}` command; use the "
             f"`purge` command, or `--purge` on a load or full run"
+        )
+    if args.only and args.command in {"dump", "schemas"}:
+        # A partial dump would overwrite associations.json with only the selected
+        # objects' pairs, silently losing the cross-type rows a later load needs;
+        # schema discovery always needs every object. Dumps stay complete.
+        parser.error(
+            f"--only cannot be combined with the `{args.command}` command; it applies "
+            f"to purge and load (the dump always covers every configured object)"
         )
     return args
 
@@ -183,16 +204,23 @@ def main() -> int:
         )
         app_config = load_objects_config(args.config)
         objects = app_config.objects
+        only = resolve_only(objects, args.only)
         cutoff_note = (
             "" if created_before is None else f" created_before={created_before.isoformat()}"
         )
         purge_requested = args.purge or args.command == "purge"
         purge_note = " purge=True" if purge_requested else ""
+        only_note = "" if only is None else f" only={','.join(sorted(only))}"
         print_phase_panel(
             "HubSpot sandbox refresh",
             f"command={args.command or 'dump+load'} dry_run={args.dry_run}{purge_note}"
-            f"{cutoff_note} log={log_path}",
+            f"{only_note}{cutoff_note} log={log_path}",
         )
+        if only is not None and args.command is None:
+            info(
+                "--only limits the purge and load phases; the dump still covers every "
+                "configured object so associations.json stays complete"
+            )
         if created_before is not None and args.command in {"dump", "schemas", "purge"}:
             warn(
                 f"--created-before applies to load only; it has no effect on the "
@@ -295,6 +323,13 @@ def main() -> int:
 
         assert account is not None  # set for every command except `dump`
 
+        # Purge takes a plain objects dict, so --only is just a filtered dict; load
+        # needs the full dict plus the filter, to resolve associations against
+        # objects that already exist in the sandbox but aren't loaded this run.
+        purge_objects = (
+            objects if only is None else {k: v for k, v in objects.items() if k in only}
+        )
+
         def purge_phase(label: str) -> None:
             run_phase(
                 phase_timings,
@@ -304,7 +339,7 @@ def main() -> int:
                 lambda: run_purge(
                     sandbox,
                     schemas_doc,
-                    objects,
+                    purge_objects,
                     dry_run=args.dry_run,
                     # A dry run archives nothing, so there is nothing to confirm.
                     confirm=(
@@ -331,6 +366,7 @@ def main() -> int:
                     data_dir,
                     dry_run=args.dry_run,
                     created_before=created_before,
+                    only=only,
                 ),
             )
 

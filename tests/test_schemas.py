@@ -453,3 +453,66 @@ def test_schema_cache_is_stale_when_older_than_threshold():
     now = datetime.now(UTC)
     doc = {"generated_at": (now - timedelta(days=STALE_SCHEMA_CACHE_DAYS + 1)).isoformat()}
     assert schema_cache_is_stale(doc, now=now) is True
+
+
+# --- record-ID keyed objects ---------------------------------------------------------------
+
+
+def _record_id_objects(*, sandbox_prop_unique=True):
+    objects = {
+        "ticket": ObjectConfig(
+            logical_name="ticket",
+            file_name="tickets.json",
+            external_id_properties=("prod_object_id",),
+            kind="native",
+            native_object_type="tickets",
+            external_id_source="record_id",
+        ),
+    }
+    prod_properties = {"tickets": [{"name": "subject", "type": "string"}]}
+    sandbox_properties = {
+        "tickets": [
+            {"name": "subject", "type": "string"},
+            _id_prop("prod_object_id", unique=sandbox_prop_unique),
+        ]
+    }
+    return objects, prod_properties, sandbox_properties
+
+
+def test_discover_schemas_record_id_property_not_required_in_prod():
+    objects, prod_properties, sandbox_properties = _record_id_objects()
+
+    doc = discover_schemas(
+        FakeClient(properties=prod_properties),
+        FakeClient(properties=sandbox_properties),
+        objects,
+    )
+
+    assert doc["objects"]["ticket"]["sandbox_internal_name"] == "tickets"
+
+
+def test_discover_schemas_record_id_property_still_checked_in_sandbox():
+    objects, prod_properties, sandbox_properties = _record_id_objects()
+    sandbox_properties = {"tickets": [{"name": "subject", "type": "string"}]}
+
+    with pytest.raises(
+        SchemaDiscoveryError, match="'prod_object_id' does not exist in sandbox"
+    ):
+        discover_schemas(
+            FakeClient(properties=prod_properties),
+            FakeClient(properties=sandbox_properties),
+            objects,
+        )
+
+
+def test_discover_schemas_record_id_property_must_be_unique_for_upsert():
+    objects, prod_properties, sandbox_properties = _record_id_objects(
+        sandbox_prop_unique=False
+    )
+
+    with pytest.raises(SchemaDiscoveryError, match="not a unique-value property in sandbox"):
+        discover_schemas(
+            FakeClient(properties=prod_properties),
+            FakeClient(properties=sandbox_properties),
+            objects,
+        )

@@ -24,6 +24,17 @@ MATCH_STRATEGY_UPSERT = "upsert"
 MATCH_STRATEGY_INDEX = "index"
 MATCH_STRATEGIES = {MATCH_STRATEGY_UPSERT, MATCH_STRATEGY_INDEX}
 
+# Where a record's external ID comes from.
+#   properties — an external-system ID stored in one of the record's own properties
+#                (the original behaviour; requires the property in both portals).
+#   record_id  — the record has no external-system ID; the prod record's own HubSpot
+#                ID (the envelope `id`) is used as the key, and load writes it into a
+#                sandbox-only property named by external_id_property. The property
+#                only needs to exist in the sandbox, not in prod.
+EXTERNAL_ID_SOURCE_PROPERTIES = "properties"
+EXTERNAL_ID_SOURCE_RECORD_ID = "record_id"
+EXTERNAL_ID_SOURCES = {EXTERNAL_ID_SOURCE_PROPERTIES, EXTERNAL_ID_SOURCE_RECORD_ID}
+
 # Deals name their pipeline properties differently from every other object type
 # (custom objects use hs_pipeline / hs_pipeline_stage).
 DEAL_PIPELINE_PROPERTIES = ("pipeline", "dealstage")
@@ -34,6 +45,8 @@ class ObjectConfig:
     logical_name: str
     file_name: str
     # External-ID properties in preference order; the first one set on a record wins.
+    # With external_id_source = "record_id" this is exactly one sandbox-only property
+    # that load fills with the prod record's HubSpot ID.
     external_id_properties: tuple[str, ...]
     kind: str  # native | custom
     native_object_type: str | None = None
@@ -41,6 +54,7 @@ class ObjectConfig:
     # (pipeline_property, stage_property), or empty when the object has no pipeline.
     pipeline_properties: tuple[str, ...] = ()
     match_strategy: str = MATCH_STRATEGY_UPSERT
+    external_id_source: str = EXTERNAL_ID_SOURCE_PROPERTIES
 
 
 def pick_external_id(
@@ -61,6 +75,29 @@ def pick_external_id(
         if text:
             return name, text
     return None
+
+
+def resolve_only(
+    objects: dict[str, ObjectConfig], only_args: list[str] | None
+) -> set[str] | None:
+    """Resolve repeated/comma-separated --only values to a validated set of logical names.
+
+    None (flag absent) means no filter. Unknown names raise rather than being ignored:
+    a typo'd --only silently loading everything is exactly the surprise the flag's user
+    is trying to avoid.
+    """
+    if not only_args:
+        return None
+    names = {name.strip() for arg in only_args for name in arg.split(",") if name.strip()}
+    if not names:
+        raise RuntimeError("--only was given but named no objects")
+    unknown = sorted(names - set(objects))
+    if unknown:
+        raise RuntimeError(
+            f"--only names no configured object: {', '.join(unknown)} "
+            f"(configured: {', '.join(objects)})"
+        )
+    return names
 
 
 CUTOFF_FORMAT_HELP = (
@@ -231,10 +268,33 @@ def load_objects_config(config_path: Path = CONFIG_FILE) -> AppConfig:
                 + ", ".join(sorted(MATCH_STRATEGIES))
             )
 
+        external_id_source = (
+            _optional_string(object_raw, "external_id_source", context)
+            or EXTERNAL_ID_SOURCE_PROPERTIES
+        )
+        if external_id_source not in EXTERNAL_ID_SOURCES:
+            raise RuntimeError(
+                f"{context}.external_id_source must be one of: "
+                + ", ".join(sorted(EXTERNAL_ID_SOURCES))
+            )
+
+        external_id_properties = _parse_external_id_properties(object_raw, context)
+        if (
+            external_id_source == EXTERNAL_ID_SOURCE_RECORD_ID
+            and len(external_id_properties) != 1
+        ):
+            # The key is always the prod record ID, so there is nothing for a
+            # preference order to choose between.
+            raise RuntimeError(
+                f"{context}: external_id_source = \"record_id\" requires exactly one "
+                f"external-ID property (the sandbox property that carries the prod "
+                f"record ID)"
+            )
+
         objects[logical_name] = ObjectConfig(
             logical_name=logical_name,
             file_name=_require_string(object_raw, "file_name", context),
-            external_id_properties=_parse_external_id_properties(object_raw, context),
+            external_id_properties=external_id_properties,
             kind=kind,
             native_object_type=native_object_type,
             custom_label_plural=custom_label_plural,
@@ -242,6 +302,7 @@ def load_objects_config(config_path: Path = CONFIG_FILE) -> AppConfig:
                 object_raw, context, native_object_type
             ),
             match_strategy=match_strategy,
+            external_id_source=external_id_source,
         )
 
     max_lengths = _parse_max_lengths(raw, config_path)
@@ -255,10 +316,12 @@ GLOBAL_SKIP_PROPERTIES = {
     "createdate",
     "hs_lastmodifieddate",
     "hubspot_owner_id",
-    # Derived from owner/business-unit assignment, which doesn't map between
-    # portals (owners are dropped on write).
+    # Derived from owner/business-unit/team assignment, which doesn't map between
+    # portals (owners are dropped on write). hs_assigned_team_ids additionally has
+    # read-only options in the sandbox, so its values can't even be re-created there.
     "hs_owning_teams",
     "hs_all_assigned_business_unit_ids",
+    "hs_assigned_team_ids",
     # References an engagement by portal-specific ID; engagements aren't migrated,
     # so the sandbox rejects the write with INVALID_OBJECT_COORDINATES.
     "hs_pinned_engagement_id",

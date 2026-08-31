@@ -221,3 +221,48 @@ def test_run_dump_writes_id_properties_on_associations(tmp_path):
         ("change_order_id", "500"),
     ]
     assert {r["from_id_property"] for r in assoc_rows} == {"deal_ext_id"}
+
+
+# --- record-ID keyed objects ---------------------------------------------------------------
+
+
+def _ticket_cfg():
+    return ObjectConfig(
+        logical_name="ticket",
+        file_name="tickets.json",
+        external_id_properties=("prod_object_id",),
+        kind="native",
+        native_object_type="tickets",
+        pipeline_properties=("hs_pipeline", "hs_pipeline_stage"),
+        external_id_source="record_id",
+    )
+
+
+def test_run_dump_record_id_source_keys_rows_on_envelope_id(tmp_path):
+    # prod_object_id exists only in the sandbox, so no prod record carries it — with
+    # external_id_source = "record_id" the envelope id is the key and nothing skips.
+    records = [
+        {"id": "9001", "properties": {"subject": "A"}},
+        {"id": "9002", "properties": {"subject": "B"}},
+    ]
+    prod = _FakeProdClient({"tickets": records})
+    schemas_doc = {
+        "objects": {
+            "ticket": {
+                "prod_internal_name": "tickets",
+                "properties": [{"name": "subject"}],
+            }
+        },
+        "association_types": [],
+    }
+
+    summary = run_dump(prod, schemas_doc, {"ticket": _ticket_cfg()}, tmp_path)
+    rows = json.loads((tmp_path / "tickets.json").read_text())
+
+    assert [(r["id_property"], r["external_id"]) for r in rows] == [
+        ("prod_object_id", "9001"),
+        ("prod_object_id", "9002"),
+    ]
+    # The key lives outside `properties` until load injects it for the sandbox write.
+    assert all("prod_object_id" not in r["properties"] for r in rows)
+    assert summary["objects"][0]["skipped_missing_external_id"] == 0

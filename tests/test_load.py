@@ -14,6 +14,7 @@ from hubspot_sandbox_refresh.load import (
     _drop_invalid_enum_values,
     _drop_rows_with_unmapped_pipeline_or_stage,
     _group_rows_by_id_property,
+    _inject_record_id_property,
     _row_key,
     _strip_skipped_properties,
     _translate_row_values,
@@ -792,3 +793,47 @@ def test_drop_rows_created_after_raises_on_blank_created_at():
 def test_drop_rows_created_after_raises_on_malformed_created_at():
     with pytest.raises(RuntimeError, match="could not parse created_at"):
         _drop_rows_created_after([_row("A", "not-a-date")], CUTOFF, "deals.json")
+
+
+# --- _inject_record_id_property --------------------------------------------------------------
+
+
+def _record_id_ticket_cfg():
+    return ObjectConfig(
+        logical_name="ticket",
+        file_name="tickets.json",
+        external_id_properties=("prod_object_id",),
+        kind="native",
+        native_object_type="tickets",
+        external_id_source="record_id",
+    )
+
+
+def test_inject_record_id_property_writes_key_into_properties():
+    rows = [
+        {"external_id": "9001", "id_property": "prod_object_id", "properties": {"subject": "A"}},
+        # A row with no properties key at all still gets one.
+        {"external_id": "9002", "id_property": "prod_object_id"},
+    ]
+
+    _inject_record_id_property(rows, _record_id_ticket_cfg())
+
+    assert rows[0]["properties"] == {"subject": "A", "prod_object_id": "9001"}
+    assert rows[1]["properties"] == {"prod_object_id": "9002"}
+
+
+def test_inject_record_id_property_noop_for_properties_source():
+    cfg = ObjectConfig(
+        logical_name="deal",
+        file_name="deals.json",
+        external_id_properties=("deal_ext_id",),
+        kind="native",
+        native_object_type="deals",
+    )
+    rows = [{"external_id": "D1", "id_property": "deal_ext_id", "properties": {"name": "x"}}]
+
+    _inject_record_id_property(rows, cfg)
+
+    assert rows == [
+        {"external_id": "D1", "id_property": "deal_ext_id", "properties": {"name": "x"}}
+    ]

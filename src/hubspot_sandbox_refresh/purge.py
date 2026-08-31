@@ -200,8 +200,8 @@ def run_purge(
 ) -> dict[str, Any]:
     """Archive every sandbox record of each configured object type.
 
-    Only the configured types are touched — contacts, tickets, notes and engagements
-    are never listed, let alone archived. Within those types *every* record goes, not
+    Only the configured types are touched — unconfigured types (contacts, notes,
+    engagements, ...) are never listed, let alone archived. Within those types *every* record goes, not
     just the ones carrying an external ID: the sandbox is a mirror of a dev database,
     so there is nothing hand-made worth preserving.
 

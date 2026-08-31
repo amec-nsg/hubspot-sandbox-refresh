@@ -13,6 +13,22 @@ external_id_property = "your_company_external_id_property"
 kind = "native"
 native_object_type = "companies"
 
+# A native object with a pipeline other than deals (tickets here) must declare its
+# pipeline properties explicitly — only deals get a default. Tickets name theirs
+# hs_pipeline / hs_pipeline_stage, like custom objects.
+[objects.ticket]
+file_name = "tickets.json"
+# For objects with no external-system ID, external_id_source = "record_id" keys each
+# record on the prod record's own HubSpot ID. external_id_property then names a
+# sandbox-only property that load fills with that ID — create it in the sandbox as a
+# single-line text property with "unique value" enabled. It does not need to exist
+# in prod.
+external_id_source = "record_id"
+external_id_property = "your_sandbox_prod_record_id_property"
+kind = "native"
+native_object_type = "tickets"
+pipeline_properties = ["hs_pipeline", "hs_pipeline_stage"]
+
 [objects.property]
 file_name = "properties.json"
 external_id_property = "your_property_external_id_property"

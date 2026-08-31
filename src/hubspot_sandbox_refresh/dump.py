@@ -8,6 +8,7 @@ from typing import Any
 from hubspot_sandbox_refresh.config import (
     CALCULATED_PREFIXES,
     DATA_DIR,
+    EXTERNAL_ID_SOURCE_RECORD_ID,
     GLOBAL_SKIP_PROPERTIES,
     ObjectConfig,
     pick_external_id,
@@ -109,7 +110,13 @@ def run_dump(
             for rec in records:
                 hs_id = str(rec.get("id"))
                 props = rec.get("properties", {})
-                picked = pick_external_id(props, cfg.external_id_properties)
+                picked: tuple[str, str] | None
+                if cfg.external_id_source == EXTERNAL_ID_SOURCE_RECORD_ID:
+                    # The prod record's own HubSpot ID is the key; load writes it into
+                    # the (sandbox-only) property. Every record has one, so none skip.
+                    picked = (cfg.external_id_properties[0], hs_id)
+                else:
+                    picked = pick_external_id(props, cfg.external_id_properties)
                 if picked is None:
                     # No candidate property was set on this record.
                     skipped_missing_external += 1

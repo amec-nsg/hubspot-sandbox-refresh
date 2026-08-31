@@ -25,13 +25,15 @@ dump rather than a superset. It is never implicit — see [Full refresh](#full-r
 
 - **Python 3.14** (managed via `mise` in this repo) and [`uv`](https://docs.astral.sh/uv/).
 - Two HubSpot **private-app** tokens:
-  - `HUBSPOT_PROD_TOKEN` — scopes: `crm.objects.{deals,companies,custom}.read`, `crm.schemas.{deals,companies,custom}.read`
+  - `HUBSPOT_PROD_TOKEN` — scopes: `crm.objects.{deals,companies,tickets,custom}.read`, `crm.schemas.{deals,companies,tickets,custom}.read` (cover every configured object type)
   - `HUBSPOT_SANDBOX_TOKEN` — same as prod, plus the `.write` equivalents, plus `oauth`
     (used to read the target portal's id and account type for the production-target guard)
 - A local `hubspot-refresh.config.toml` defining which objects to copy and their external-ID properties.
 - The sandbox portal must already have:
   - Any configured custom object schemas. Matching internal names are discovered at runtime; the configured UI plural label is what connects the two portals.
-  - Matching external-ID properties on every configured object.
+  - Matching external-ID properties on every configured object (for
+    `external_id_source = "record_id"` objects, the ID-carrier property exists in the
+    sandbox only — see below).
   - Matching property definitions for any fields you expect to load.
   - Association labels used by prod.
 - For best results, enum option labels and pipeline/stage labels should match between prod and sandbox. The app will translate differing internal values/IDs when it can find an unambiguous label match.
@@ -58,6 +60,23 @@ Each `[objects.<logical_name>]` table in `hubspot-refresh.config.toml` takes:
 | `external_id_properties` | The same thing, as an ordered list, for objects whose records carry one of several IDs. Mutually exclusive with the singular key. |
 | `pipeline_properties` | `[pipeline_property, stage_property]`. Defaults to `["pipeline", "dealstage"]` for deals and to none for everything else; custom objects with a pipeline use `["hs_pipeline", "hs_pipeline_stage"]`. |
 | `match_strategy` | `upsert` (default) or `index`. See below. |
+| `external_id_source` | `properties` (default) or `record_id`. See below. |
+
+### Objects with no external ID (`external_id_source = "record_id"`)
+
+Some objects (tickets here) have no ID in the external system at all. Setting
+`external_id_source = "record_id"` keys each record on the **prod record's own HubSpot
+ID** instead of a property value: dump takes it from the record envelope (so no records
+are skipped), and load writes it into the property named by `external_id_property` —
+a **sandbox-only** property you create once in the sandbox portal (single-line text,
+"unique value" enabled; it does not need to exist in prod, and schema discovery only
+checks the sandbox for it).
+
+Everything downstream behaves exactly like a normal object: upsert matching, re-run
+idempotency, associations, `--created-before`, and purge all work unchanged. The one
+semantic difference: prod record IDs identify the *HubSpot record*, not the external
+entity, so a ticket deleted and re-created in prod becomes a new sandbox record (the
+old one lingers until a `--purge`, same as any prod-deleted record).
 
 ### Multiple external-ID properties
 
@@ -125,10 +144,32 @@ uv run hubspot-sandbox-refresh load --dry-run
 uv run hubspot-sandbox-refresh --created-before 2026-06-01
 uv run hubspot-sandbox-refresh load --created-before 2026-06-01 --dry-run
 
+# limit purge/load to specific objects (repeat the flag or comma-separate). The dump of
+# a full run stays complete, so associations to objects outside --only still resolve
+# against the sandbox records that already exist there. Not valid with dump/schemas.
+uv run hubspot-sandbox-refresh load --only ticket
+uv run hubspot-sandbox-refresh --only ticket,deal --dry-run
+uv run hubspot-sandbox-refresh purge --only ticket
+
 # override the default data/ directory and config file path (useful if not running from
 # the repo root, or to keep multiple portal configs side by side)
 uv run hubspot-sandbox-refresh --data-dir /path/to/data --config /path/to/config.toml
 ```
+
+### Partial runs (`--only`)
+
+`--only <logical_name>` limits **purge and load** to the named objects; dumps always
+cover every configured object (a partial dump would rewrite `associations.json` with
+only the selected objects' pairs, silently losing the cross-type rows a later load
+needs — hence `--only` is rejected on the `dump` and `schemas` commands).
+
+Associations still work across the boundary: rows linking a loaded object to one
+outside `--only` are resolved by reading (never writing) the excluded object's
+sandbox records by external ID, so a `load --only ticket` wires ticket→deal
+associations to the deals already in the sandbox from an earlier run. Rows whose other
+side isn't in the sandbox yet are skipped with a warning as usual, and rows touching
+no selected object at all are excluded (counted as `skipped_unselected`). Unknown
+names abort rather than being ignored.
 
 You can also invoke the module directly: `uv run python -m hubspot_sandbox_refresh ...`.
 
@@ -171,8 +212,8 @@ time the sandbox becomes a superset of prod rather than a mirror of it. `--purge
 every existing sandbox record of the configured object types first, so the load leaves
 exactly the dumped record set behind.
 
-- **Scope is the configured object types only.** Contacts, tickets, notes, and engagements
-  are never listed, let alone archived. Within those types **every** record goes, not just
+- **Scope is the configured object types only.** Unconfigured types (contacts, notes,
+  engagements, ...) are never listed, let alone archived. Within those types **every** record goes, not just
   ones carrying an external ID — the sandbox is synced from a dev database, so there is
   nothing hand-made worth keeping.
 - **Soft delete.** HubSpot's `batch/archive` moves records to the recycle bin (~90 days),
