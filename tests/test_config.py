@@ -369,3 +369,36 @@ def test_resolve_only_rejects_blank_values():
 
     with pytest.raises(RuntimeError, match="named no objects"):
         resolve_only(_dummy_objects(), [" , "])
+
+
+def test_load_objects_config_parses_skip_properties(tmp_path):
+    path = _write(
+        tmp_path,
+        """
+        [objects.deal]
+        file_name = "deals.json"
+        external_id_property = "deal_ext_id"
+        kind = "native"
+        native_object_type = "deals"
+        skip_properties = ["complete_estimate_by", "another_field"]
+        """,
+    )
+
+    app_config = load_objects_config(path)
+
+    assert app_config.objects["deal"].skip_properties == ("complete_estimate_by", "another_field")
+
+
+def test_load_objects_config_skip_properties_defaults_to_empty(tmp_path):
+    path = _write(
+        tmp_path,
+        """
+        [objects.deal]
+        file_name = "deals.json"
+        external_id_property = "deal_ext_id"
+        kind = "native"
+        native_object_type = "deals"
+        """,
+    )
+
+    assert load_objects_config(path).objects["deal"].skip_properties == ()

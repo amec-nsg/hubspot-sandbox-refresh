@@ -166,6 +166,37 @@ class HubSpotClient:
             "PATCH", f"/crm/v3/properties/{object_type}/{property_name}", json=payload
         )
 
+    # --- property validation rules -------------------------------------------------
+    # `object_type` must be something the validations API can resolve: a native name
+    # (`deals`, `tickets`) or an objectTypeId (`2-268324351`); a custom object's
+    # fully-qualified name is rejected with "Unable to infer object type". There is
+    # no delete: DELETE on either the property or the rule-type path is a 405.
+
+    def list_property_validations(self, object_type: str) -> list[dict[str, Any]]:
+        """Every property of the object that carries validation rules, as
+        `{propertyName, propertyValidationRules: [{ruleType, ruleArguments, ...}]}`."""
+        payload = self._request("GET", f"/crm/v3/property-validations/{object_type}")
+        return payload.get("results", [])
+
+    def put_property_validation_rule(
+        self,
+        object_type: str,
+        property_name: str,
+        rule_type: str,
+        rule_arguments: list[str],
+        should_apply_normalization: bool | None = None,
+    ) -> dict[str, Any]:
+        """Create or replace the rule of `rule_type` on the property; other rule types
+        on the same property are left alone."""
+        body: dict[str, Any] = {"ruleArguments": rule_arguments}
+        if should_apply_normalization is not None:
+            body["shouldApplyNormalization"] = should_apply_normalization
+        return self._request(
+            "PUT",
+            f"/crm/v3/property-validations/{object_type}/{property_name}/rule-type/{rule_type}",
+            json=body,
+        )
+
     def list_association_labels(
         self, from_type: str, to_type: str
     ) -> list[dict[str, Any]]:

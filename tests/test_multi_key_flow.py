@@ -92,6 +92,14 @@ class _FakeSandbox:
     def __init__(self):
         self.created_associations = []
 
+    # No validation rules in these fakes; the pause/restore path is covered in
+    # test_validation_rules.py.
+    def list_schemas(self):
+        return []
+
+    def list_property_validations(self, object_type):
+        return []
+
     # deal — upsert match strategy
     def batch_upsert(self, object_type, records, id_property):
         return [

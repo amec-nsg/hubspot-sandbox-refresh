@@ -837,3 +837,12 @@ def test_inject_record_id_property_noop_for_properties_source():
     assert rows == [
         {"external_id": "D1", "id_property": "deal_ext_id", "properties": {"name": "x"}}
     ]
+
+
+def test_strip_skipped_properties_honours_per_object_skip_list():
+    rows = [{"properties": {"complete_estimate_by": "2026-07-23", "name": "CO-1"}}]
+
+    stripped = _strip_skipped_properties(rows, ("complete_estimate_by",))
+
+    assert rows[0]["properties"] == {"name": "CO-1"}
+    assert stripped == {"complete_estimate_by"}

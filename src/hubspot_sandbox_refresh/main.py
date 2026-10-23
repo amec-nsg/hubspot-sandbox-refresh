@@ -21,7 +21,7 @@ from hubspot_sandbox_refresh.config import (
 )
 from hubspot_sandbox_refresh.dump import run_dump
 from hubspot_sandbox_refresh.hubspot_client import HubSpotClient
-from hubspot_sandbox_refresh.load import run_load
+from hubspot_sandbox_refresh.load import make_rule_removal_prompt, run_load
 from hubspot_sandbox_refresh.logging_utils import get_verbose_logger, setup_run_logging
 from hubspot_sandbox_refresh.purge import (
     ALLOW_PRODUCTION_FLAG,
@@ -367,6 +367,7 @@ def main() -> int:
                     dry_run=args.dry_run,
                     created_before=created_before,
                     only=only,
+                    rule_removal_prompt=make_rule_removal_prompt(assume_yes=args.yes),
                 ),
             )
 

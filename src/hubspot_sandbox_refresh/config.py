@@ -55,6 +55,10 @@ class ObjectConfig:
     pipeline_properties: tuple[str, ...] = ()
     match_strategy: str = MATCH_STRATEGY_UPSERT
     external_id_source: str = EXTERNAL_ID_SOURCE_PROPERTIES
+    # Properties never written to the sandbox for this object, on top of
+    # GLOBAL_SKIP_PROPERTIES. The escape hatch for portal-specific fields the sandbox
+    # rejects on write (e.g. a date property with a "must be in the future" rule).
+    skip_properties: tuple[str, ...] = ()
 
 
 def pick_external_id(
@@ -303,6 +307,9 @@ def load_objects_config(config_path: Path = CONFIG_FILE) -> AppConfig:
             ),
             match_strategy=match_strategy,
             external_id_source=external_id_source,
+            skip_properties=tuple(
+                _optional_string_list(object_raw, "skip_properties", context) or ()
+            ),
         )
 
     max_lengths = _parse_max_lengths(raw, config_path)

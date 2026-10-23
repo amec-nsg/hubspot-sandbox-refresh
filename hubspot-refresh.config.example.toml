@@ -62,6 +62,11 @@ pipeline_properties = ["hs_pipeline", "hs_pipeline_stage"]
 # property in both portals. "index" reads the sandbox once and does
 # batch/update + batch/create instead — use it when the ID properties are not unique.
 match_strategy = "index"
+# Optional: properties never written to the sandbox for this object (in addition to
+# GLOBAL_SKIP_PROPERTIES). Use it for fields the sandbox rejects on write. (Date
+# fields with "must be after/before today" rules don't need this — those rules are
+# paused automatically while the object loads and restored afterwards.)
+# skip_properties = ["your_future_dated_property"]
 
 # Optional: property max lengths not exposed by the HubSpot schemas API but still
 # enforced by the upsert endpoint. Uncomment and adjust as needed.

@@ -166,6 +166,10 @@ def run_dump(
     association_started_at = time.monotonic()
     associations: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str, str, str, str, int]] = set()
+    # Rows carry the *prod* type id. The sandbox id is only known for the sandbox the
+    # schema cache described at dump time; load translates against the current cache,
+    # so a dump survives a sandbox portal swap (a fresh sandbox assigns new ids to every
+    # custom association label).
     association_types = schemas_doc.get("association_types", [])
     association_total = max(len(association_types), 1)
 
@@ -177,7 +181,6 @@ def run_dump(
             from_type = assoc["from_type"]
             to_type = assoc["to_type"]
             prod_type_id = int(assoc["prod_type_id"])
-            sandbox_type_id = int(assoc["sandbox_type_id"])
             category = assoc.get("category", "HUBSPOT_DEFINED")
 
             from_internal = schemas_doc["objects"][from_type]["prod_internal_name"]
@@ -213,7 +216,7 @@ def run_dump(
                         to_type,
                         to_id_property,
                         to_ext,
-                        sandbox_type_id,
+                        prod_type_id,
                     )
                     if dedupe_key in seen:
                         continue
@@ -226,7 +229,7 @@ def run_dump(
                             "to_type": to_type,
                             "to_id_property": to_id_property,
                             "to_ext_id": to_ext,
-                            "type_id": sandbox_type_id,
+                            "prod_type_id": prod_type_id,
                             "category": category,
                         }
                     )

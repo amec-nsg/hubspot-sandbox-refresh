@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import re
+import sys
 import time
-from datetime import datetime
+from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +51,290 @@ def _read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+# Validation rules whose outcome depends on *when* a value is written. Prod data
+# satisfied them at write time; replayed later it no longer does — a "date must be
+# after today" rule rejects every historical value, and one bad value fails the whole
+# batch of 100 with INVALID_AFTER_DURATION. Every other rule type judges the value
+# alone and is left running: prod data already passed it.
+#
+# HubSpot's public API can create or overwrite these rules but never remove them
+# (DELETE is 405), and the period argument only ever moves an AFTER_* threshold
+# further into the future (negative periods are clamped to zero) — verified against
+# the sandbox 2026-09-11. So the tool cannot switch a rule off itself, but it *can*
+# put one back. The flow is therefore: find the rules the data would actually
+# violate, ask the operator to remove them in the sandbox UI, verify they are gone,
+# write, then re-create them. Declined (or --yes / non-TTY): drop only the violating
+# values and load the rest.
+TIME_RELATIVE_RULE_TYPES = frozenset(
+    {
+        "AFTER_DURATION",
+        "BEFORE_DURATION",
+        "AFTER_DATETIME_DURATION",
+        "BEFORE_DATETIME_DURATION",
+    }
+)
+_AFTER_RULE_TYPES = frozenset({"AFTER_DURATION", "AFTER_DATETIME_DURATION"})
+
+# Rules removed for a run are recorded here until re-created, so a run killed
+# mid-load (no `finally` runs on SIGKILL or a power cut) is repaired by the next one.
+PENDING_RULES_FILE = "pending_validation_rules.json"
+
+# (logical object name, blocking rules) -> True once the operator has removed them.
+RuleRemovalPrompt = Callable[[str, list[dict[str, Any]]], bool]
+
+_PERIOD_RE = re.compile(r"^(-)?P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?$")
+
+
+def _period_days(argument: str) -> int | None:
+    """Approximate an ISO-8601 period as days; None if unparseable.
+
+    HubSpot clamps a negative period to zero, so "-P200Y" behaves like "P0D".
+    """
+    match = _PERIOD_RE.match(str(argument).strip())
+    if not match:
+        return None
+    negative, years, months, weeks, days = match.groups()
+    if negative:
+        return 0
+    return int(years or 0) * 365 + int(months or 0) * 30 + int(weeks or 0) * 7 + int(days or 0)
+
+
+def _value_date(value: Any) -> date | None:
+    """The calendar date of a HubSpot date/datetime value (ISO string or epoch ms)."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.lstrip("-").isdigit():
+        return datetime.fromtimestamp(int(text) / 1000, tz=UTC).date()
+    try:
+        return parse_iso_datetime(text).date()
+    except ValueError:
+        return None
+
+
+def _violates(rule_type: str, period_days: int | None, value: date, today: date) -> bool:
+    """Would HubSpot reject `value` under this rule today?
+
+    AFTER_*: the value must be strictly after today + period; BEFORE_*: strictly
+    before it (the threshold moves the same way for both — verified). An unparseable
+    period is treated as violated, so the operator gets asked rather than a batch failing.
+    """
+    if period_days is None:
+        return True
+    threshold = today + timedelta(days=period_days)
+    if rule_type in _AFTER_RULE_TYPES:
+        return value <= threshold
+    return value >= threshold
+
+
+def _resolve_validation_object_type(
+    sandbox: HubSpotClient, cfg: ObjectConfig, internal_name: str, schemas_cache: list | None
+) -> tuple[str | None, list | None]:
+    """The identifier the validations API accepts for this object.
+
+    Native names work as-is; a custom object needs its objectTypeId (the fully-
+    qualified name is rejected), looked up once per run from the sandbox schema list,
+    which is returned so callers can reuse it.
+    """
+    if cfg.kind == "native":
+        return internal_name, schemas_cache
+    if schemas_cache is None:
+        schemas_cache = sandbox.list_schemas()
+    for schema in schemas_cache:
+        if internal_name in (schema.get("fullyQualifiedName"), schema.get("name")):
+            object_type_id = schema.get("objectTypeId")
+            return (str(object_type_id) if object_type_id else None), schemas_cache
+    return None, schemas_cache
+
+
+def _find_blocking_rules(
+    logical: str,
+    object_type: str,
+    rows: list[dict],
+    listing: list[dict[str, Any]],
+    today: date,
+) -> list[dict[str, Any]]:
+    """Time-relative rules that at least one row's value would violate today.
+
+    Each result carries what's needed to re-create the rule plus `violating`, the
+    number of values it would reject.
+    """
+    blocking: list[dict[str, Any]] = []
+    for entry in listing:
+        prop_name = entry.get("propertyName")
+        if not isinstance(prop_name, str):
+            continue
+        dates = [
+            value_date
+            for row in rows
+            if (value_date := _value_date((row.get("properties") or {}).get(prop_name)))
+        ]
+        if not dates:
+            continue
+        for rule in entry.get("propertyValidationRules") or []:
+            rule_type = rule.get("ruleType")
+            if rule_type not in TIME_RELATIVE_RULE_TYPES:
+                continue
+            arguments = [str(a) for a in rule.get("ruleArguments") or []]
+            period_days = _period_days(arguments[0]) if arguments else None
+            violating = sum(_violates(rule_type, period_days, d, today) for d in dates)
+            if violating:
+                blocking.append(
+                    {
+                        "object": logical,
+                        "object_type": object_type,
+                        "property_name": prop_name,
+                        "rule_type": rule_type,
+                        "rule_arguments": arguments,
+                        "should_apply_normalization": rule.get("shouldApplyNormalization"),
+                        "violating": violating,
+                    }
+                )
+    return blocking
+
+
+def _rules_still_present(
+    listing: list[dict[str, Any]], rules: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    present = {
+        (entry.get("propertyName"), rule.get("ruleType"))
+        for entry in listing
+        for rule in entry.get("propertyValidationRules") or []
+    }
+    return [r for r in rules if (r["property_name"], r["rule_type"]) in present]
+
+
+def _drop_violating_values(
+    rows: list[dict], rules: list[dict[str, Any]], today: date
+) -> dict[str, int]:
+    """Remove the values a still-active rule would reject, so the batch goes through.
+
+    Only the offending values go — the rest of the record loads. Returns
+    {property_name: values dropped}.
+    """
+    dropped: dict[str, int] = {}
+    for rule in rules:
+        prop_name = rule["property_name"]
+        arguments = rule.get("rule_arguments") or []
+        period_days = _period_days(arguments[0]) if arguments else None
+        for row in rows:
+            props = row.get("properties") or {}
+            value_date = _value_date(props.get(prop_name))
+            if value_date is None:
+                continue
+            if _violates(rule["rule_type"], period_days, value_date, today):
+                del props[prop_name]
+                dropped[prop_name] = dropped.get(prop_name, 0) + 1
+    return dropped
+
+
+def _describe_rule(rule: dict[str, Any]) -> str:
+    meaning = {
+        "AFTER_DURATION": "date must be in the future",
+        "AFTER_DATETIME_DURATION": "datetime must be in the future",
+        "BEFORE_DURATION": "date must be in the past",
+        "BEFORE_DATETIME_DURATION": "datetime must be in the past",
+    }.get(rule["rule_type"], rule["rule_type"])
+    arguments = " ".join(rule.get("rule_arguments") or [])
+    return f"{rule['property_name']} — {rule['rule_type']} {arguments} ({meaning})"
+
+
+def make_rule_removal_prompt(
+    *, assume_yes: bool, reader: Callable[[str], str] | None = None
+) -> RuleRemovalPrompt:
+    """Build the operator prompt used when validation rules block the data.
+
+    Returns True only if the operator says they removed the rules in the sandbox UI
+    (the load then verifies). `--yes` and a non-TTY stdin can't have anyone at the
+    keyboard, so they answer no: the violating values are dropped and the load goes on.
+    """
+
+    def prompt(logical: str, rules: list[dict[str, Any]]) -> bool:
+        total = sum(r["violating"] for r in rules)
+        warn(
+            f"{logical}: {len(rules)} sandbox validation rule(s) would reject {total} "
+            f"value(s) in the data:"
+        )
+        for rule in rules:
+            warn(f"    {_describe_rule(rule)}: {rule['violating']} value(s)")
+        info(
+            "HubSpot's API can re-create these rules but cannot remove them. To load the "
+            "values, remove the rule(s) now in the sandbox UI (Settings → Properties → "
+            "the object → the property → Rules), then answer y; they are re-created "
+            "automatically after this object loads. Answer n to load without the "
+            "violating values."
+        )
+        if assume_yes:
+            warn("--yes given; loading without the violating value(s)")
+            return False
+        active_reader = reader
+        if active_reader is None:
+            if not sys.stdin.isatty():
+                warn("stdin is not a TTY; loading without the violating value(s)")
+                return False
+            active_reader = input
+        answer = active_reader("Rules removed in the sandbox UI? [y/N]: ")
+        return answer.strip().lower() in {"y", "yes"}
+
+    return prompt
+
+
+def _restore_validation_rules(
+    sandbox: HubSpotClient, rules: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Re-create removed rules. Returns the ones that could not be restored."""
+    failed: list[dict[str, Any]] = []
+    for rule in rules:
+        try:
+            sandbox.put_property_validation_rule(
+                rule["object_type"],
+                rule["property_name"],
+                rule["rule_type"],
+                rule["rule_arguments"],
+                rule.get("should_apply_normalization"),
+            )
+        except HubSpotAPIError as exc:
+            warn(
+                f"{rule['object']}.{rule['property_name']}: could not re-create "
+                f"{rule['rule_type']} rule {rule['rule_arguments']}: {exc}"
+            )
+            failed.append(rule)
+    return failed
+
+
+def _write_pending_rules(path: Path, rules: list[dict[str, Any]]) -> None:
+    if rules:
+        path.write_text(json.dumps(rules, indent=2), encoding="utf-8")
+    elif path.exists():
+        path.unlink()
+
+
+def _restore_pending_rules_from_previous_run(
+    sandbox: HubSpotClient, path: Path, *, dry_run: bool
+) -> None:
+    """Repair a sandbox left without rules by a run that died before re-creating them."""
+    if not path.exists():
+        return
+    pending = json.loads(path.read_text(encoding="utf-8"))
+    if not pending:
+        path.unlink()
+        return
+    names = ", ".join(
+        sorted({f"{r['object']}.{r['property_name']} ({r['rule_type']})" for r in pending})
+    )
+    if dry_run:
+        warn(
+            f"{len(pending)} validation rule(s) removed for an earlier run were never "
+            f"re-created ({names}); a non-dry run re-creates them"
+        )
+        return
+    warn(f"re-creating {len(pending)} validation rule(s) left off by an earlier run: {names}")
+    failed = _restore_validation_rules(sandbox, pending)
+    _write_pending_rules(path, failed)
+
+
 def _inject_record_id_property(rows: list[dict], cfg: ObjectConfig) -> None:
     """For external_id_source = "record_id" objects, write each row's key (the prod
     record's HubSpot ID) into the sandbox-only ID property.
@@ -64,14 +351,22 @@ def _inject_record_id_property(rows: list[dict], cfg: ObjectConfig) -> None:
         props[id_property] = str(row["external_id"])
 
 
-def _strip_skipped_properties(rows: list[dict]) -> set[str]:
+def _strip_skipped_properties(
+    rows: list[dict], extra_skip: tuple[str, ...] | frozenset[str] = ()
+) -> set[str]:
     """Drop always-skip properties at load time too, so skip-list changes take
-    effect on existing data files without a re-dump. Returns the stripped names."""
+    effect on existing data files without a re-dump. `extra_skip` is the object's
+    own `skip_properties` from the config. Returns the stripped names."""
     stripped: set[str] = set()
+    extra = set(extra_skip)
     for row in rows:
         props = row.get("properties") or {}
         for key in list(props):
-            if key in GLOBAL_SKIP_PROPERTIES or key.startswith(CALCULATED_PREFIXES):
+            if (
+                key in GLOBAL_SKIP_PROPERTIES
+                or key in extra
+                or key.startswith(CALCULATED_PREFIXES)
+            ):
                 del props[key]
                 stripped.add(key)
     return stripped
@@ -535,8 +830,13 @@ def run_load(
     dry_run: bool = False,
     created_before: datetime | None = None,
     only: set[str] | None = None,
+    rule_removal_prompt: RuleRemovalPrompt | None = None,
 ) -> dict[str, Any]:
     """Load data/*.json into the sandbox, then create associations.
+
+    `rule_removal_prompt` is asked, per object, to have time-relative validation
+    rules that block the data removed in the sandbox UI; None never asks, so the
+    violating values are dropped instead.
 
     `only` (from --only) limits which objects are written. The full `objects` dict is
     still required: associations between a loaded object and one that already exists
@@ -556,6 +856,11 @@ def run_load(
             f"--only: loading {', '.join(sorted(selected))}; not loading: {excluded_note}"
         )
 
+    pending_rules_path = data_dir / PENDING_RULES_FILE
+    _restore_pending_rules_from_previous_run(sandbox, pending_rules_path, dry_run=dry_run)
+    sandbox_schemas_cache: list | None = None
+    today = datetime.now(UTC).date()
+
     object_total = len(selected)
     with make_progress(total=object_total) as progress:
         task_id = None if progress is None else progress.add_task("Loading objects", total=object_total)
@@ -573,12 +878,13 @@ def run_load(
                 progress.update(task_id, description=f"Loading {logical} into {internal_name}")
 
             _inject_record_id_property(rows, cfg)
-            stripped_props = _strip_skipped_properties(rows)
+            stripped_props = _strip_skipped_properties(rows, cfg.skip_properties)
             if stripped_props:
                 progress_info(
                     progress,
-                    f"{logical}: stripped always-skip properties still present in the data "
-                    f"file (stale dump): {', '.join(sorted(stripped_props))}",
+                    f"{logical}: stripped skipped properties present in the data file "
+                    f"(global skip list, or skip_properties in the config): "
+                    f"{', '.join(sorted(stripped_props))}",
                 )
 
             # Before any translation or enum work: no point translating rows about to
@@ -686,26 +992,115 @@ def run_load(
                     f"in sandbox: {preview}{extra}"
                 )
 
+            # Time-relative validation rules the data would trip: have the operator
+            # remove them in the UI (the API can't), verify, write, and re-create them
+            # in `finally`. Declined: drop just the violating values. The pending file
+            # covers a hard kill between removal and re-creation.
+            validation_object_type, sandbox_schemas_cache = _resolve_validation_object_type(
+                sandbox, cfg, internal_name, sandbox_schemas_cache
+            )
+            blocking_rules: list[dict[str, Any]] = []
+            removed_rules: list[dict[str, Any]] = []
+            dropped_rule_values: dict[str, int] = {}
+            if validation_object_type is None:
+                warn(
+                    f"{logical}: could not resolve the objectTypeId of {internal_name}; "
+                    f"validation rules were not checked"
+                )
+            else:
+                try:
+                    rule_listing = sandbox.list_property_validations(validation_object_type)
+                except HubSpotAPIError as exc:
+                    warn(f"{logical}: could not read validation rules: {exc}")
+                else:
+                    blocking_rules = _find_blocking_rules(
+                        logical, validation_object_type, rows, rule_listing, today
+                    )
+            if blocking_rules and dry_run:
+                progress_info(
+                    progress,
+                    f"{logical}: would ask for {len(blocking_rules)} validation rule(s) to be "
+                    f"removed in the sandbox UI before loading: "
+                    + "; ".join(
+                        f"{_describe_rule(r)}: {r['violating']} value(s)" for r in blocking_rules
+                    ),
+                )
+            elif blocking_rules:
+                still_present = blocking_rules
+                if rule_removal_prompt is not None:
+                    if progress is not None:
+                        progress.stop()
+                    operator_removed = rule_removal_prompt(logical, blocking_rules)
+                    if progress is not None:
+                        progress.start()
+                    if operator_removed:
+                        assert validation_object_type is not None
+                        try:
+                            relisted = sandbox.list_property_validations(validation_object_type)
+                        except HubSpotAPIError as exc:
+                            warn(f"{logical}: could not re-read validation rules: {exc}")
+                        else:
+                            still_present = _rules_still_present(relisted, blocking_rules)
+                            removed_rules = [r for r in blocking_rules if r not in still_present]
+                        if still_present:
+                            warn(
+                                f"{logical}: still present in the sandbox: "
+                                + ", ".join(_describe_rule(r) for r in still_present)
+                            )
+                if removed_rules:
+                    _write_pending_rules(pending_rules_path, removed_rules)
+                    progress_info(
+                        progress,
+                        f"{logical}: {len(removed_rules)} validation rule(s) removed by the "
+                        f"operator; re-creating them after this object loads",
+                    )
+                dropped_rule_values = _drop_violating_values(rows, still_present, today)
+                for prop_name, count in dropped_rule_values.items():
+                    warn(
+                        f"{logical}.{prop_name}: dropped {count} value(s) a time-relative "
+                        f"validation rule would reject"
+                    )
+
             failed_count = 0
             updated_count = 0
             created_count = 0
-            if cfg.match_strategy == MATCH_STRATEGY_INDEX:
-                resolved, failed_count, updated_count, created_count = _update_or_create_rows(
-                    sandbox, logical, internal_name, rows, cfg, progress, dry_run=dry_run
-                )
-                if dry_run:
-                    # No writes happened, so nothing new has a sandbox id; stand in
-                    # the external id so association counts stay meaningful.
-                    resolved = {_row_key(row, cfg): str(row["external_id"]) for row in rows}
-                ext_to_hs[logical].update(resolved)
-            elif dry_run:
-                for row in rows:
-                    ext_to_hs[logical][_row_key(row, cfg)] = str(row["external_id"])
-            else:
-                resolved, failed_count = _upsert_rows(
-                    sandbox, logical, internal_name, rows, cfg, progress
-                )
-                ext_to_hs[logical].update(resolved)
+            try:
+                if cfg.match_strategy == MATCH_STRATEGY_INDEX:
+                    resolved, failed_count, updated_count, created_count = (
+                        _update_or_create_rows(
+                            sandbox, logical, internal_name, rows, cfg, progress, dry_run=dry_run
+                        )
+                    )
+                    if dry_run:
+                        # No writes happened, so nothing new has a sandbox id; stand in
+                        # the external id so association counts stay meaningful.
+                        resolved = {
+                            _row_key(row, cfg): str(row["external_id"]) for row in rows
+                        }
+                    ext_to_hs[logical].update(resolved)
+                elif dry_run:
+                    for row in rows:
+                        ext_to_hs[logical][_row_key(row, cfg)] = str(row["external_id"])
+                else:
+                    resolved, failed_count = _upsert_rows(
+                        sandbox, logical, internal_name, rows, cfg, progress
+                    )
+                    ext_to_hs[logical].update(resolved)
+            finally:
+                if removed_rules:
+                    unrestored = _restore_validation_rules(sandbox, removed_rules)
+                    _write_pending_rules(pending_rules_path, unrestored)
+                    if unrestored:
+                        warn(
+                            f"{logical}: {len(unrestored)} validation rule(s) could not be "
+                            f"re-created; recorded in {pending_rules_path} and retried on "
+                            f"the next run"
+                        )
+                    else:
+                        progress_info(
+                            progress,
+                            f"{logical}: re-created {len(removed_rules)} validation rule(s)",
+                        )
 
             if progress is not None and task_id is not None:
                 progress.advance(task_id)
@@ -744,6 +1139,8 @@ def run_load(
                     "failed": failed_count,
                     "skipped_cutoff": skipped_cutoff,
                     "skipped_unmapped_pipeline": skipped_unmapped_pipeline,
+                    "paused_rules": len(removed_rules),
+                    "dropped_rule_values": sum(dropped_rule_values.values()),
                     "elapsed_seconds": time.monotonic() - object_started_at,
                 }
             )
@@ -792,14 +1189,22 @@ def run_load(
     create_rows_by_pair: dict[tuple[str, str], list[dict]] = {}
     skipped = 0
     skipped_invalid_type = 0
-    association_type_map: dict[tuple[str, str, int], dict[str, Any]] = {}
+    # Rows written by the current dump carry `prod_type_id`, resolved here against the
+    # *current* schema cache — so the same dump loads into any sandbox. Older dumps
+    # carry `type_id`, the sandbox id of whichever portal the cache described at dump
+    # time; those still resolve through the legacy map (prod and sandbox ids alike),
+    # but only while that portal is the target.
+    prod_type_map: dict[tuple[str, str, int], dict[str, Any]] = {}
+    legacy_type_map: dict[tuple[str, str, int], dict[str, Any]] = {}
     valid_sandbox_type_ids: dict[tuple[str, str], set[int]] = {}
     for assoc_type in schemas_doc.get("association_types", []):
         pair = (assoc_type["from_type"], assoc_type["to_type"])
         sandbox_type_id = int(assoc_type["sandbox_type_id"])
+        prod_type_id = int(assoc_type["prod_type_id"])
         valid_sandbox_type_ids.setdefault(pair, set()).add(sandbox_type_id)
-        association_type_map[(pair[0], pair[1], int(assoc_type["prod_type_id"]))] = assoc_type
-        association_type_map[(pair[0], pair[1], sandbox_type_id)] = assoc_type
+        prod_type_map[(pair[0], pair[1], prod_type_id)] = assoc_type
+        legacy_type_map[(pair[0], pair[1], prod_type_id)] = assoc_type
+        legacy_type_map[(pair[0], pair[1], sandbox_type_id)] = assoc_type
 
     for row in assoc_rows:
         from_type = row["from_type"]
@@ -821,8 +1226,10 @@ def run_load(
             continue
 
         logical_pair = (from_type, to_type)
-        row_type_id = int(row["type_id"])
-        assoc_type = association_type_map.get((from_type, to_type, row_type_id))
+        if row.get("prod_type_id") is not None:
+            assoc_type = prod_type_map.get((from_type, to_type, int(row["prod_type_id"])))
+        else:
+            assoc_type = legacy_type_map.get((from_type, to_type, int(row["type_id"])))
         if not assoc_type:
             skipped_invalid_type += 1
             continue
