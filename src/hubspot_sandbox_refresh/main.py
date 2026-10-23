@@ -9,13 +9,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from dotenv import load_dotenv
+from dotenv import find_dotenv, load_dotenv
 
 from hubspot_sandbox_refresh.config import (
+    ACCOUNTS_DIR,
     CONFIG_FILE,
     CUTOFF_FORMAT_HELP,
     DATA_DIR,
+    AccountPaths,
     load_objects_config,
+    resolve_account,
     parse_cutoff,
     resolve_only,
 )
@@ -72,7 +75,7 @@ def _require_env(name: str) -> str:
     return value
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="HubSpot sandbox refresh utility")
     parser.add_argument(
         "command",
@@ -117,15 +120,22 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--account",
+        metavar="NAME",
+        help=(
+            f"Run against {ACCOUNTS_DIR}/NAME/: its {CONFIG_FILE}, {DATA_DIR}/ and .env "
+            "(whose tokens override any already in the environment). Cannot be "
+            "combined with --data-dir or --config."
+        ),
+    )
+    parser.add_argument(
         "--data-dir",
         type=Path,
-        default=DATA_DIR,
         help=f"Directory for schema cache, dumped JSON, and logs (default: {DATA_DIR})",
     )
     parser.add_argument(
         "--config",
         type=Path,
-        default=CONFIG_FILE,
         help=f"Path to the object config TOML file (default: {CONFIG_FILE})",
     )
     parser.add_argument(
@@ -157,7 +167,22 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="With the `schemas` command, also print the full schema mapping JSON to stdout",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    args.account_paths = None
+    if args.account is not None:
+        if args.data_dir is not None or args.config is not None:
+            # Merging would let one account's config run against another's data dir
+            # (and its schema cache) — refuse rather than pick a winner.
+            parser.error("--account cannot be combined with --data-dir or --config")
+        try:
+            args.account_paths = resolve_account(args.account)
+        except ValueError as exc:
+            parser.error(str(exc))
+        args.data_dir = args.account_paths.data_dir
+        args.config = args.account_paths.config
+    else:
+        args.data_dir = args.data_dir if args.data_dir is not None else DATA_DIR
+        args.config = args.config if args.config is not None else CONFIG_FILE
     if args.purge and args.command in {"dump", "schemas"}:
         # Neither command writes to the sandbox, so --purge here can only be a mistake
         # — and it is not the kind of mistake to resolve by guessing.
@@ -186,7 +211,15 @@ def main() -> int:
     log_path = setup_run_logging(logs_dir, sys.argv)
     logger = get_verbose_logger()
 
-    load_dotenv()
+    account_paths: AccountPaths | None = args.account_paths
+    if account_paths is not None:
+        # override=True: a token exported earlier for another account must not win
+        # over the account that was explicitly asked for.
+        load_dotenv(account_paths.env_file, override=True)
+    else:
+        # Search from the CWD, not this file, so running inside accounts/<name>/ picks
+        # up that account's .env.
+        load_dotenv(find_dotenv(usecwd=True))
 
     prod: HubSpotClient | None = None
     sandbox: HubSpotClient | None = None
@@ -211,9 +244,10 @@ def main() -> int:
         purge_requested = args.purge or args.command == "purge"
         purge_note = " purge=True" if purge_requested else ""
         only_note = "" if only is None else f" only={','.join(sorted(only))}"
+        account_note = "" if account_paths is None else f"account={account_paths.name} "
         print_phase_panel(
             "HubSpot sandbox refresh",
-            f"command={args.command or 'dump+load'} dry_run={args.dry_run}{purge_note}"
+            f"{account_note}command={args.command or 'dump+load'} dry_run={args.dry_run}{purge_note}"
             f"{only_note}{cutoff_note} log={log_path}",
         )
         if only is not None and args.command is None:

@@ -6,3 +6,6 @@ data/
 __pycache__/
 *.pyc
 plans/
+accounts/*/.env
+accounts/*/hubspot-refresh.config.toml
+accounts/*/data/

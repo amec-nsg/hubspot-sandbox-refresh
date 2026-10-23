@@ -24,9 +24,14 @@ uv run hubspot-sandbox-refresh --dry-run         # no writes to any portal; dump
 uv run hubspot-sandbox-refresh --created-before 2026-06-01  # load only records created strictly before this UTC instant
 uv run hubspot-sandbox-refresh load --only ticket         # limit purge/load to specific objects (repeatable/comma-separated); rejected for dump/schemas
 uv run hubspot-sandbox-refresh --data-dir other-dir --config other.toml  # override defaults
+uv run hubspot-sandbox-refresh --account empire load  # use accounts/empire/{.env,hubspot-refresh.config.toml,data/}
 ```
 
 Equivalent: `uv run python -m hubspot_sandbox_refresh ...`.
+
+### Accounts
+
+Each prod/sandbox portal pair lives in its own gitignored `accounts/<name>/` directory (currently `empire` and `genius`) holding `.env`, `hubspot-refresh.config.toml` and `data/`. Select one with `--account <name>` from the repo root, or `cd accounts/<name>` and run without flags (`.env` is found by searching up from the CWD). `--account` (`config.resolve_account`) requires the account's `.env` to exist and loads it with `override=True`, so tokens exported in the shell for another account can't leak into the run; it is a parse error combined with `--data-dir` / `--config`, because mixing one account's config with another's data dir would reuse the wrong schema cache. Keep accounts in separate data dirs: `schemas.json`, `associations.json` and `pending_validation_rules.json` are all portal-specific.
 
 ### Development
 

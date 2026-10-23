@@ -28,7 +28,7 @@ dump rather than a superset. It is never implicit — see [Full refresh](#full-r
   - `HUBSPOT_PROD_TOKEN` — scopes: `crm.objects.{deals,companies,tickets,custom}.read`, `crm.schemas.{deals,companies,tickets,custom}.read` (cover every configured object type)
   - `HUBSPOT_SANDBOX_TOKEN` — same as prod, plus the `.write` equivalents, plus `oauth`
     (used to read the target portal's id and account type for the production-target guard)
-- A local `hubspot-refresh.config.toml` defining which objects to copy and their external-ID properties.
+- Per account, a local `hubspot-refresh.config.toml` defining which objects to copy and their external-ID properties (see [Accounts](#accounts)).
 - The sandbox portal must already have:
   - Any configured custom object schemas. Matching internal names are discovered at runtime; the configured UI plural label is what connects the two portals.
   - Matching external-ID properties on every configured object (for
@@ -42,11 +42,51 @@ dump rather than a superset. It is never implicit — see [Full refresh](#full-r
 
 ```bash
 uv sync
-cp .env.example .env
-cp hubspot-refresh.config.example.toml hubspot-refresh.config.toml
-# then edit .env and fill in both tokens
-# and edit hubspot-refresh.config.toml for your HubSpot objects/properties
+mkdir -p accounts/<name>/data
+cp .env.example accounts/<name>/.env
+cp hubspot-refresh.config.example.toml accounts/<name>/hubspot-refresh.config.toml
+# then edit accounts/<name>/.env and fill in both tokens
+# and edit accounts/<name>/hubspot-refresh.config.toml for your HubSpot objects/properties
 ```
+
+### Accounts
+
+Each account — one prod portal and the sandbox it refreshes — lives in its own directory
+under `accounts/`, so tokens, config, and the schema cache never cross between them:
+
+```
+accounts/
+  empire/
+    .env                          # HUBSPOT_PROD_TOKEN / HUBSPOT_SANDBOX_TOKEN for this account
+    hubspot-refresh.config.toml   # this account's objects and external-ID properties
+    data/                         # this account's schema cache, dumps, and logs
+  genius/
+    ...
+```
+
+Pick an account in one of two ways:
+
+```bash
+# from the repo root
+uv run hubspot-sandbox-refresh --account empire load
+
+# or from inside the account directory, with no flags (uv finds the project from here)
+cd accounts/empire
+uv run hubspot-sandbox-refresh load
+```
+
+`--account` requires `accounts/<name>/.env` to exist, and its tokens **override** any
+`HUBSPOT_*_TOKEN` already exported in your shell, so a token left over from another
+account can't leak into the run. When you `cd` in instead, the `.env` is found by
+searching up from the current directory, and exported variables still win over it —
+unset them before switching accounts that way. `--account` can't be combined with
+`--data-dir` or `--config`: mixing one account's config with another's data directory
+would reuse the wrong schema cache.
+
+There is no config or `.env` at the repo root, so a run from the root without
+`--account` stops with "Missing local config file" rather than guessing an account.
+
+Everything under `accounts/*/` (`.env`, config, `data/`) is gitignored.
 
 ## Object config
 
@@ -112,6 +152,9 @@ distinct records.
 
 ## Usage
 
+The examples below omit the account; add `--account <name>` from the repo root, or run
+them from inside `accounts/<name>/`. Paths like `data/` are relative to the account.
+
 ```bash
 # full refresh: dump prod -> data/, then load data/ -> sandbox
 uv run hubspot-sandbox-refresh
@@ -151,8 +194,10 @@ uv run hubspot-sandbox-refresh load --only ticket
 uv run hubspot-sandbox-refresh --only ticket,deal --dry-run
 uv run hubspot-sandbox-refresh purge --only ticket
 
-# override the default data/ directory and config file path (useful if not running from
-# the repo root, or to keep multiple portal configs side by side)
+# run against one account's directory (see Accounts above)
+uv run hubspot-sandbox-refresh --account genius schemas
+
+# or point at an arbitrary data directory and config file instead (not with --account)
 uv run hubspot-sandbox-refresh --data-dir /path/to/data --config /path/to/config.toml
 ```
 
@@ -277,7 +322,7 @@ Interactive terminal runs also show richer output: colored phase panels, progres
 
 ## What lands on disk
 
-After a successful dump, `data/` contains:
+After a successful dump, the account's `data/` (e.g. `accounts/empire/data/`) contains:
 
 ```
 data/
@@ -292,7 +337,7 @@ data/
     run-*.log                # verbose per-run logs
 ```
 
-Everything in `data/` is gitignored. The real `hubspot-refresh.config.toml` is also gitignored because it may contain portal-specific object and property names.
+Everything in `data/` is gitignored. The real `hubspot-refresh.config.toml` and `.env` are also gitignored because they hold tokens and portal-specific object and property names.
 
 ## Development
 
@@ -320,8 +365,10 @@ uv run pytest
 
 ## Troubleshooting
 
-- `Missing required environment variable: HUBSPOT_*_TOKEN` — `.env` wasn't loaded or the token field is blank.
-- `Missing local config file: hubspot-refresh.config.toml` — copy `hubspot-refresh.config.example.toml` and fill it in.
+- `Missing required environment variable: HUBSPOT_*_TOKEN` — no `.env` was loaded or the token field is blank.
+- `unknown account '<name>' ...; available: ...` — no `accounts/<name>/` directory; the error lists the ones that exist.
+- `account '<name>' has no accounts/<name>/.env` — create it from `.env.example`.
+- `Missing local config file: hubspot-refresh.config.toml` — you ran from the repo root without `--account` (use `--account <name>` or `cd accounts/<name>`), or the account directory has no config yet: copy `hubspot-refresh.config.example.toml` into it and fill it in.
 - `External-ID property problems: ... is not a unique-value property` — HubSpot's `batch/upsert` only matches on unique-value properties and fails silently otherwise, creating a duplicate of every record on each run. Either recreate the property with `hasUniqueValue` set (it can only be set at creation time), or give that object `match_strategy = "index"`.
 - `schema cache has no mapping for <object>` — you added an object to the config; the cache is rediscovered automatically, no action needed.
 - Load fails on a pipeline / stage / enum property — re-run `uv run hubspot-sandbox-refresh schemas` and confirm the labels/options match closely enough to build a mapping; otherwise align the sandbox config or add the property to `GLOBAL_SKIP_PROPERTIES` in `src/hubspot_sandbox_refresh/config.py`.

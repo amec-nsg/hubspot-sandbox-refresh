@@ -11,6 +11,51 @@ SCHEMAS_FILE = DATA_DIR / "schemas.json"
 ASSOCIATIONS_FILE = DATA_DIR / "associations.json"
 CONFIG_FILE = Path("hubspot-refresh.config.toml")
 CONFIG_EXAMPLE_FILE = Path("hubspot-refresh.config.example.toml")
+# Each account (a prod/sandbox portal pair) gets accounts/<name>/ holding its own .env,
+# config TOML and data dir; --account <name> selects one.
+ACCOUNTS_DIR = Path("accounts")
+ENV_FILE_NAME = ".env"
+
+
+@dataclass(frozen=True)
+class AccountPaths:
+    name: str
+    root: Path
+    config: Path
+    data_dir: Path
+    env_file: Path
+
+
+def resolve_account(name: str, accounts_dir: Path = ACCOUNTS_DIR) -> AccountPaths:
+    """Map an account name to its directory layout, or raise ValueError.
+
+    The .env must exist: falling back to whatever tokens happen to be in the
+    environment is exactly how a run ends up pointed at the other account's portals.
+    """
+    if not name or name.startswith(".") or Path(name).name != name:
+        raise ValueError(f"invalid account name {name!r}: use a plain directory name")
+    root = accounts_dir / name
+    if not root.is_dir():
+        available = (
+            sorted(p.name for p in accounts_dir.iterdir() if p.is_dir())
+            if accounts_dir.is_dir()
+            else []
+        )
+        hint = f"available: {', '.join(available)}" if available else f"no accounts under {accounts_dir}/"
+        raise ValueError(f"unknown account {name!r} (no directory {root}); {hint}")
+    env_file = root / ENV_FILE_NAME
+    if not env_file.is_file():
+        raise ValueError(
+            f"account {name!r} has no {env_file}; create it with HUBSPOT_PROD_TOKEN "
+            f"and HUBSPOT_SANDBOX_TOKEN (see .env.example)"
+        )
+    return AccountPaths(
+        name=name,
+        root=root,
+        config=root / CONFIG_FILE,
+        data_dir=root / DATA_DIR,
+        env_file=env_file,
+    )
 
 
 # How load matches a dumped row to an existing sandbox record.
